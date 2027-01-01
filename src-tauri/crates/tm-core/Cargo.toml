@@ -1,0 +1,9 @@
+[package]
+name = "tm-core"
+version = "0.2.0"
+edition = "2021"
+description = "Pure-logic SSE parser, multi-protocol LLM usage extractor, and pricing calculator for TokenMeter"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

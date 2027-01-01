@@ -1,498 +1,322 @@
 use crate::models::*;
-use crate::poller;
-use crate::crypto;
-use std::sync::{Arc, Mutex};
-use tauri::{Manager, State};
+use std::path::Path;
+use std::sync::Arc;
+use tauri::{AppHandle, State};
+use tauri_plugin_autostart::ManagerExt;
 
-/// 解析配置文件路径：
-/// 1) 工作目录下 config.json（开发模式：config 放项目根，便于编辑）；
-/// 2) exe 所在目录（安装版：跟随可执行文件，不受启动 cwd 影响）。
-fn resolve_config_path() -> std::path::PathBuf {
-    if let Ok(cwd) = std::env::current_dir() {
-        let p = cwd.join("config.json");
-        if p.exists() {
-            return p;
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("config.json");
-        }
-    }
-    std::path::PathBuf::from("config.json")
-}
-
-/// 加载配置；返回 (配置, 实际使用的配置文件路径)
-/// 自动解密 API Key，明文 Key 会自动加密并回写
-pub fn load_config() -> (AppConfig, std::path::PathBuf) {
-    let path = resolve_config_path();
-    log::info!("尝试加载配置文件: {}", path.display());
-    
+/// Load v2 `config.json` from `path`. Missing files fall back to defaults and are created.
+/// Corrupt files are backed up with a timestamp before falling back to defaults.
+pub fn load_config(path: &Path) -> AppConfig {
     if !path.exists() {
-        log::warn!("配置文件不存在，使用默认配置: {}", path.display());
-        return (AppConfig::default(), path);
-    }
-    
-    let content = match std::fs::read_to_string(&path) {
-        Ok(c) => {
-            log::info!("配置文件读取成功，大小: {} bytes", c.len());
-            c
+        let cfg = AppConfig::default();
+        if let Err(e) = save_config_to_disk(&cfg, path) {
+            log::warn!("Failed to write initial config {}: {e}", path.display());
         }
+        return cfg;
+    }
+
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
         Err(e) => {
-            log::error!("读取配置文件失败 ({}): {}", path.display(), e);
-            // 记录可能的权限问题
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                log::error!("权限被拒绝，请检查文件权限或杀毒软件拦截");
-            }
-            return (AppConfig::default(), path);
+            log::error!("Failed to read config {}: {e}", path.display());
+            return AppConfig::default();
         }
     };
-    
+
     match serde_json::from_str::<AppConfig>(&content) {
         Ok(mut cfg) => {
-            log::info!("配置解析成功，模型数量: {}", cfg.models.len());
-            
-            // 解密所有模型的 API Key
-            let mut needs_save = false;
-            for model in &mut cfg.models {
-                match crypto::decrypt_api_key(&model.api_key) {
-                    Ok(decrypted) => {
-                        if decrypted != model.api_key {
-                            // Key was encrypted, update with decrypted version
-                            model.api_key = decrypted;
-                        } else if !crypto::is_encrypted(&model.api_key) && !model.api_key.is_empty() {
-                            // Key is plaintext, needs encryption
-                            log::info!("检测到明文 API Key，正在加密...");
-                            model.api_key = crypto::encrypt_api_key(&model.api_key);
-                            needs_save = true;
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("解密 API Key 失败: {}", e);
-                    }
-                }
-            }
-            
-            // 如果有明文 Key 被加密，保存配置
-            if needs_save {
-                log::info!("自动加密明文 API Key 并保存配置");
-                if let Err(e) = save_config(&cfg, &path) {
-                    log::error!("保存加密后的配置失败: {}", e);
-                }
-            }
-            
-            (cfg, path)
+            normalize_config(&mut cfg);
+            cfg
         }
         Err(e) => {
-            // 配置损坏：先备份再重置，避免下一次保存用空配置覆盖原文件（数据丢失）
-            let bak = std::path::PathBuf::from(format!(
-                "{}.bak.{}",
-                path.display(),
+            let bak = path.with_file_name(format!(
+                "config.json.bak.{}",
                 chrono::Utc::now().format("%Y%m%d%H%M%S")
             ));
-            log::error!("配置解析失败 ({}): {}，已备份为 {}", path.display(), e, bak.display());
-            if std::fs::rename(&path, &bak).is_err() {
-                log::error!("备份损坏配置失败: {}", path.display());
-            }
-            (AppConfig::default(), path)
+            log::error!(
+                "Failed to parse config {}: {e}; backing up to {}",
+                path.display(),
+                bak.display()
+            );
+            let _ = std::fs::rename(path, &bak);
+            let cfg = AppConfig::default();
+            let _ = save_config_to_disk(&cfg, path);
+            cfg
         }
     }
 }
 
-/// 保存配置到指定路径（自动加密 API Key）
-pub fn save_config(config: &AppConfig, path: &std::path::Path) -> Result<(), String> {
-    // 创建加密后的配置副本
-    let mut encrypted_config = config.clone();
-    for model in &mut encrypted_config.models {
-        if !model.api_key.is_empty() && !crypto::is_encrypted(&model.api_key) {
-            model.api_key = crypto::encrypt_api_key(&model.api_key);
+pub fn save_config_to_disk(config: &AppConfig, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create config dir {}: {e}", parent.display()))?;
         }
     }
-    
-    let content = serde_json::to_string_pretty(&encrypted_config)
-        .map_err(|e| format!("序列化配置失败: {}", e))?;
+    let content = serde_json::to_string_pretty(config)
+        .map_err(|e| format!("Failed to serialize config: {e}"))?;
     std::fs::write(path, content)
-        .map_err(|e| format!("写入配置文件失败 ({}): {}", path.display(), e))?;
+        .map_err(|e| format!("Failed to write config {}: {e}", path.display()))?;
     Ok(())
 }
 
-/// 获取所有模型配置
-#[tauri::command]
-pub fn get_models(state: State<'_, Arc<Mutex<AppState>>>) -> Result<Vec<ModelConfig>, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(state.config.models.clone())
-}
-
-/// 添加模型
-#[tauri::command]
-pub fn add_model(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    model: ModelConfig,
-) -> Result<Vec<ModelConfig>, String> {
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-    
-    // 检查ID是否重复
-    if state.config.models.iter().any(|m| m.id == model.id) {
-        return Err("模型ID已存在".to_string());
+fn normalize_config(cfg: &mut AppConfig) {
+    cfg.version = CONFIG_VERSION;
+    if cfg.proxy.port == 0 {
+        cfg.proxy.port = DEFAULT_PROXY_PORT;
     }
-    
-    state.config.models.push(model);
-    save_config(&state.config, &state.config_path)?;
-    Ok(state.config.models.clone())
+    if cfg.retention_days == 0 {
+        cfg.retention_days = DEFAULT_RETENTION_DAYS;
+    }
+    if cfg.balance_refresh_minutes == 0 {
+        cfg.balance_refresh_minutes = DEFAULT_BALANCE_REFRESH_MINUTES;
+    }
+    if cfg.budget.currency.trim().is_empty() {
+        cfg.budget.currency = "CNY".to_string();
+    }
 }
 
-/// 更新模型
+fn validate_provider(p: &ProviderConfig) -> Result<(), String> {
+    if p.id.trim().is_empty() {
+        return Err("Provider id is required".to_string());
+    }
+    if p.name.trim().is_empty() {
+        return Err("Provider name is required".to_string());
+    }
+    if p.base_url.trim().is_empty() {
+        return Err("Provider baseUrl is required".to_string());
+    }
+    if !VALID_PROTOCOLS.contains(&p.protocol.as_str()) {
+        return Err(format!(
+            "Invalid protocol '{}'. Expected one of: {}",
+            p.protocol,
+            VALID_PROTOCOLS.join(", ")
+        ));
+    }
+    if p.currency.trim().is_empty() {
+        return Err("Provider currency is required".to_string());
+    }
+    Ok(())
+}
+
+fn load_pricing_from_disk(path: &Path) -> Result<PricingTableDto, String> {
+    if !path.exists() {
+        return Ok(PricingTableDto::default());
+    }
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read pricing overrides {}: {e}", path.display()))?;
+    serde_json::from_str::<PricingTableDto>(&content)
+        .map_err(|e| format!("Failed to parse pricing overrides {}: {e}", path.display()))
+}
+
+fn save_pricing_to_disk(pricing: &PricingTableDto, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create config dir {}: {e}", parent.display()))?;
+        }
+    }
+    let content = serde_json::to_string_pretty(pricing)
+        .map_err(|e| format!("Failed to serialize pricing overrides: {e}"))?;
+    std::fs::write(path, content)
+        .map_err(|e| format!("Failed to write pricing overrides {}: {e}", path.display()))?;
+    Ok(())
+}
+
+// ========== Analytics & Requests ==========
+
 #[tauri::command]
-pub fn update_model(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    model: ModelConfig,
-) -> Result<Vec<ModelConfig>, String> {
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-    
-    if let Some(index) = state.config.models.iter().position(|m| m.id == model.id) {
-        state.config.models[index] = model;
-        save_config(&state.config, &state.config_path)?;
-        Ok(state.config.models.clone())
+pub fn get_overview(state: State<'_, Arc<AppState>>, range: String) -> Result<Overview, String> {
+    state.storage.get_overview(&range)
+}
+
+#[tauri::command]
+pub fn list_requests(
+    state: State<'_, Arc<AppState>>,
+    params: Option<ListRequestsParams>,
+) -> Result<Vec<RequestRecord>, String> {
+    state.storage.list_requests(&params.unwrap_or_default())
+}
+
+#[tauri::command]
+pub fn export_csv(state: State<'_, Arc<AppState>>, range: String) -> Result<String, String> {
+    state.storage.export_csv(&range)
+}
+
+// ========== Config & Providers ==========
+
+#[tauri::command]
+pub fn get_config(state: State<'_, Arc<AppState>>) -> Result<AppConfig, String> {
+    let cfg = state.config.read().unwrap_or_else(|e| e.into_inner());
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+pub fn save_config(
+    state: State<'_, Arc<AppState>>,
+    mut config: AppConfig,
+) -> Result<AppConfig, String> {
+    for p in &config.providers {
+        validate_provider(p)?;
+    }
+    normalize_config(&mut config);
+    save_config_to_disk(&config, &state.config_path)?;
+    let mut current = state.config.write().unwrap_or_else(|e| e.into_inner());
+    *current = config.clone();
+    Ok(config)
+}
+
+#[tauri::command]
+pub fn list_provider_presets() -> Result<Vec<ProviderPresetDto>, String> {
+    let file = tm_core::default_provider_presets()
+        .map_err(|e| format!("Failed to load built-in provider presets: {e}"))?;
+    Ok(file
+        .presets
+        .into_iter()
+        .map(|p| ProviderPresetDto {
+            inject_stream_usage: p.should_inject_stream_usage(),
+            id: p.id,
+            name: p.name,
+            base_url: p.base_url,
+            protocol: p.protocol.as_str().to_string(),
+            currency: p.currency,
+            balance_adapter: p.balance_adapter,
+            docs_url: p.docs_url,
+            note: p.note,
+            source_url: p.source_url,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub fn upsert_provider(
+    state: State<'_, Arc<AppState>>,
+    provider: ProviderConfig,
+) -> Result<AppConfig, String> {
+    validate_provider(&provider)?;
+    let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = cfg.providers.iter_mut().find(|p| p.id == provider.id) {
+        *existing = provider;
     } else {
-        Err("模型不存在".to_string())
+        cfg.providers.push(provider);
     }
+    normalize_config(&mut cfg);
+    save_config_to_disk(&cfg, &state.config_path)?;
+    Ok(cfg.clone())
 }
 
-/// 删除模型
 #[tauri::command]
-pub fn delete_model(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    id: String,
-) -> Result<Vec<ModelConfig>, String> {
-    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.config.models.retain(|m| m.id != id);
-    // usage_data removed - using SQLite storage
-    save_config(&state.config, &state.config_path)?;
-    Ok(state.config.models.clone())
+pub fn delete_provider(state: State<'_, Arc<AppState>>, id: String) -> Result<AppConfig, String> {
+    let mut cfg = state.config.write().unwrap_or_else(|e| e.into_inner());
+    cfg.providers.retain(|p| p.id != id);
+    save_config_to_disk(&cfg, &state.config_path)?;
+    Ok(cfg.clone())
 }
 
-/// 测试模型连接
+// ========== Proxy (stubs until Phase B @proxy) ==========
+
 #[tauri::command]
-pub async fn test_connection(config: ModelConfig) -> Result<String, String> {
-    poller::test_model_connection(&config).await
+pub fn get_proxy_status(state: State<'_, Arc<AppState>>) -> Result<ProxyStatus, String> {
+    let status = state.proxy_status.read().unwrap_or_else(|e| e.into_inner());
+    Ok(status.clone())
 }
 
-/// 汇总一组用量记录为统计值（两个 stats 命令共用，P2-4）
-fn compute_stats(records: &[UsageRecord]) -> DailyStats {
-    DailyStats {
-        input_tokens: records.iter().map(|r| r.input_tokens).sum(),
-        output_tokens: records.iter().map(|r| r.output_tokens).sum(),
-        total_tokens: records.iter().map(|r| r.total_tokens).sum(),
-        request_count: records.len() as u32,
-        total_cost: records.iter().map(|r| r.cost).sum(),
+#[tauri::command]
+pub async fn restart_proxy(state: State<'_, Arc<AppState>>) -> Result<ProxyStatus, String> {
+    // Stub until Phase B @proxy wires the axum proxy lifecycle.
+    let status = state.proxy_status.read().unwrap_or_else(|e| e.into_inner());
+    Ok(status.clone())
+}
+
+// ========== Balances (stubs until Phase B @balance) ==========
+
+#[tauri::command]
+pub fn set_balance_key(_provider_id: String, _key: String) -> Result<(), String> {
+    Err("Balance key storage is not wired yet".to_string())
+}
+
+#[tauri::command]
+pub fn clear_balance_key(_provider_id: String) -> Result<(), String> {
+    Err("Balance key storage is not wired yet".to_string())
+}
+
+#[tauri::command]
+pub fn get_balances(state: State<'_, Arc<AppState>>) -> Result<Vec<BalanceSnapshot>, String> {
+    state.storage.get_latest_balances()
+}
+
+#[tauri::command]
+pub async fn refresh_balances(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<BalanceSnapshot>, String> {
+    // Stub until Phase B @balance wires official balance adapters.
+    state.storage.get_latest_balances()
+}
+
+// ========== Pricing Overrides ==========
+
+#[tauri::command]
+pub fn get_pricing(state: State<'_, Arc<AppState>>) -> Result<PricingTableDto, String> {
+    if state.pricing_path.exists() {
+        return load_pricing_from_disk(&state.pricing_path);
     }
-}
-
-/// 获取模型今日统计
-#[tauri::command]
-pub fn get_daily_stats(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    model_id: String,
-) -> Result<DailyStats, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    
-    let detail = state.storage.query_daily_detail("model", Some(&model_id), &today)?;
-    
-    Ok(DailyStats {
-        input_tokens: detail.input_tokens,
-        output_tokens: detail.output_tokens,
-        total_tokens: detail.total_tokens,
-        request_count: detail.request_count,
-        total_cost: detail.total_cost,
+    let table = tm_core::default_pricing_table()
+        .map_err(|e| format!("Failed to load built-in pricing table: {e}"))?;
+    Ok(PricingTableDto {
+        updated_at: table.updated_at,
+        rules: table
+            .rules
+            .into_iter()
+            .map(|r| PricingRuleDto {
+                provider: r.provider,
+                pattern: r.pattern,
+                currency: r.currency,
+                input: r.input,
+                input_cache_hit: r.input_cache_hit,
+                cache_write: r.cache_write,
+                output: r.output,
+                source_url: r.source_url,
+                updated_at: r.updated_at,
+                note: r.note,
+            })
+            .collect(),
     })
 }
 
-/// 获取所有模型的今日统计
 #[tauri::command]
-pub fn get_all_daily_stats(
-    state: State<'_, Arc<Mutex<AppState>>>,
-) -> Result<std::collections::HashMap<String, DailyStats>, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let mut result = std::collections::HashMap::new();
-
-    for model in &state.config.models {
-        if let Ok(detail) = state.storage.query_daily_detail("model", Some(&model.id), &today) {
-            result.insert(model.id.clone(), DailyStats {
-                input_tokens: detail.input_tokens,
-                output_tokens: detail.output_tokens,
-                total_tokens: detail.total_tokens,
-                request_count: detail.request_count,
-                total_cost: detail.total_cost,
-            });
-        }
+pub fn save_pricing(
+    state: State<'_, Arc<AppState>>,
+    mut pricing: PricingTableDto,
+) -> Result<PricingTableDto, String> {
+    if pricing.updated_at.trim().is_empty() {
+        pricing.updated_at = chrono::Local::now().format("%Y-%m-%d").to_string();
     }
-
-    Ok(result)
+    save_pricing_to_disk(&pricing, &state.pricing_path)?;
+    Ok(pricing)
 }
 
-/// 手动触发轮询
-#[tauri::command]
-pub async fn trigger_poll(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
-    let models = {
-        let s = state.lock().unwrap_or_else(|e| e.into_inner());
-        s.config.models.clone()
-    };
+// ========== Autostart (tauri-plugin-autostart) ==========
 
-    for model in &models {
-        match poller::poll_model_usage(model).await {
-            Ok(record) => {
-                let s = state.lock().unwrap_or_else(|e| e.into_inner());
-                // 与自动轮询共用“追加 + 今日裁剪”，保持口径一致
-                poller::append_to_storage(&*s, model, record);
-                drop(s);
-                let _ = app.emit_all(
-                    "poll-status",
-                    serde_json::json!({ "id": model.id, "name": model.name, "ok": true }),
-                );
-            }
-            Err(e) => {
-                log::error!("手动轮询模型 {} 失败: {}", model.name, e);
-                // 记录到数据库
-                {
-                    let s = state.lock().unwrap_or_else(|e| e.into_inner());
-                    let _ = s.storage.log_error("commands", &format!("手动轮询模型 {} 失败", model.name), &e);
-                }
-                let _ = app.emit_all(
-                    "poll-status",
-                    serde_json::json!({ "id": model.id, "name": model.name, "ok": false, "error": e }),
-                );
-            }
-        }
+#[tauri::command]
+pub fn get_autostart(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|e| format!("Failed to read autostart status: {e}"))
+}
+
+#[tauri::command]
+pub fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let manager = app.autolaunch();
+    if enabled {
+        manager
+            .enable()
+            .map_err(|e| format!("Failed to enable autostart: {e}"))?;
+    } else {
+        manager
+            .disable()
+            .map_err(|e| format!("Failed to disable autostart: {e}"))?;
     }
-
-    let _ = app.emit_all("usage-updated", ());
-    Ok(())
-}
-
-// ========== 历史查询命令 ==========
-
-/// 查询用量详情（按维度）
-#[tauri::command]
-pub fn query_usage_detail(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    params: QueryParams,
-) -> Result<DailyDetail, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.query_daily_detail(
-        &params.dimension,
-        params.filter.as_deref(),
-        &params.date,
-    )
-}
-
-/// 获取近N天的每日花费
-#[tauri::command]
-pub fn get_daily_costs(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    dimension: String,
-    filter: Option<String>,
-    days: u32,
-) -> Result<Vec<DailyCost>, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.get_daily_costs(&dimension, filter.as_deref(), days)
-}
-
-/// 获取 API Key 列表
-#[tauri::command]
-pub fn get_api_key_list(
-    state: State<'_, Arc<Mutex<AppState>>>,
-) -> Result<Vec<ApiKeyInfo>, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.get_api_key_list()
-}
-
-/// 获取指定日期的请求记录列表
-#[tauri::command]
-pub fn get_daily_records(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    dimension: String,
-    filter: Option<String>,
-    date: String,
-    show_ignored: bool,
-) -> Result<Vec<RecordItem>, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.get_daily_records(&dimension, filter.as_deref(), &date, show_ignored)
-}
-
-/// 忽略记录
-#[tauri::command]
-pub fn ignore_record(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    record_id: i64,
-) -> Result<(), String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.ignore_record(record_id)
-}
-
-/// 取消忽略记录
-#[tauri::command]
-pub fn unignore_record(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    record_id: i64,
-) -> Result<(), String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.unignore_record(record_id)
-}
-
-// ========== 日志相关命令 ==========
-
-/// 获取最近的日志
-#[tauri::command]
-pub fn get_recent_logs(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    limit: u32,
-) -> Result<Vec<DebugLog>, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.get_recent_logs(limit)
-}
-
-/// 按级别获取日志
-#[tauri::command]
-pub fn get_logs_by_level(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    level: String,
-    limit: u32,
-) -> Result<Vec<DebugLog>, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.get_logs_by_level(&level, limit)
-}
-
-/// 获取日志统计
-#[tauri::command]
-pub fn get_log_stats(
-    state: State<'_, Arc<Mutex<AppState>>>,
-) -> Result<LogStats, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.get_log_stats()
-}
-
-// ========== 自启动控制命令 ==========
-
-// Manual autostart implementation using Windows Registry
-// Registry key: HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run
-const AUTOSTART_REG_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const AUTOSTART_APP_NAME: &str = "TokenMeter";
-
-/// Get the path to the current executable
-fn get_exe_path() -> Result<String, String> {
-    std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .map_err(|e| format!("获取程序路径失败: {}", e))
-}
-
-/// 检查自启动状态（Windows Registry）
-#[tauri::command]
-pub fn is_autostart_enabled() -> Result<bool, String> {
-    use winreg::enums::*;
-    use winreg::RegKey;
-    
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let run_key = hkcu.open_subkey_with_flags(AUTOSTART_REG_KEY, KEY_READ)
-        .map_err(|e| format!("打开注册表失败: {}", e))?;
-    
-    match run_key.get_value::<String, _>(AUTOSTART_APP_NAME) {
-        Ok(_) => Ok(true),
-        Err(_) => Ok(false),
-    }
-}
-
-/// 启用自启动（添加到 Windows Registry）
-#[tauri::command]
-pub fn enable_autostart() -> Result<(), String> {
-    use winreg::enums::*;
-    use winreg::RegKey;
-    
-    let exe_path = get_exe_path()?;
-    
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (run_key, _) = hkcu.create_subkey(AUTOSTART_REG_KEY)
-        .map_err(|e| format!("打开注册表失败: {}", e))?;
-    
-    run_key.set_value(AUTOSTART_APP_NAME, &exe_path)
-        .map_err(|e| {
-            let error_msg = format!("写入注册表失败: {}", e);
-            log::error!("{}", error_msg);
-            
-            if e.to_string().contains("permission") || e.to_string().contains("access") {
-                log::error!("可能原因: 注册表写入权限被拒绝");
-                log::error!("  1. 以管理员身份运行程序");
-                log::error!("  2. 检查杀毒软件是否拦截注册表修改");
-            }
-            
-            error_msg
-        })?;
-    
-    log::info!("已启用自启动: {}", exe_path);
-    Ok(())
-}
-
-/// 禁用自启动（从 Windows Registry 删除）
-#[tauri::command]
-pub fn disable_autostart() -> Result<(), String> {
-    use winreg::enums::*;
-    use winreg::RegKey;
-    
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let run_key = hkcu.open_subkey_with_flags(AUTOSTART_REG_KEY, KEY_WRITE)
-        .map_err(|e| format!("打开注册表失败: {}", e))?;
-    
-    match run_key.delete_value(AUTOSTART_APP_NAME) {
-        Ok(_) => {
-            log::info!("已禁用自启动");
-            Ok(())
-        }
-        Err(e) => {
-            // If the key doesn't exist, that's fine
-            if e.to_string().contains("not found") || e.to_string().contains("找不到") {
-                log::info!("自启动未启用，无需禁用");
-                Ok(())
-            } else {
-                let error_msg = format!("删除注册表项失败: {}", e);
-                log::error!("{}", error_msg);
-                Err(error_msg)
-            }
-        }
-    }
-}
-
-// ========== 数据清理命令 ==========
-
-/// 获取清理统计
-#[tauri::command]
-pub fn get_cleanup_stats(
-    state: State<'_, Arc<Mutex<AppState>>>,
-) -> Result<CleanupStats, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.get_cleanup_stats(3) // 保留3个月
-}
-
-/// 导出指定月份的 CSV
-#[tauri::command]
-pub fn export_month_csv(
-    state: State<'_, Arc<Mutex<AppState>>>,
-    year: i32,
-    month: u32,
-) -> Result<String, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    state.storage.export_month_csv(year, month)
-}
-
-/// 清理旧数据
-#[tauri::command]
-pub fn cleanup_old_data(
-    state: State<'_, Arc<Mutex<AppState>>>,
-) -> Result<usize, String> {
-    let state = state.lock().unwrap_or_else(|e| e.into_inner());
-    let stats = state.storage.get_cleanup_stats(3)?;
-    state.storage.cleanup_before(&stats.cutoff_date)
+    manager
+        .is_enabled()
+        .map_err(|e| format!("Failed to read autostart status: {e}"))
 }

@@ -6,6 +6,8 @@ pnpm-debug.log*
 
 # ---- Rust / Tauri 构建产物 ----
 src-tauri/target/
+src-tauri/crates/*/target/
+src-tauri/gen/schemas/
 # src-tauri/.cargo/ 可放本地的源替换/镜像配置（可选，不入库）
 src-tauri/.cargo/
 *.rs.bk

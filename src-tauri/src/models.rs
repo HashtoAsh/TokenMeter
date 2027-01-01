@@ -1,194 +1,349 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
-/// 模型配置
+pub const CONFIG_VERSION: u32 = 2;
+pub const DEFAULT_PROXY_PORT: u16 = 17321;
+pub const DEFAULT_RETENTION_DAYS: u32 = 90;
+pub const DEFAULT_BALANCE_REFRESH_MINUTES: u32 = 15;
+
+pub const VALID_PROTOCOLS: &[&str] = &[
+    "openai_chat",
+    "openai_responses",
+    "anthropic_messages",
+    "gemini",
+];
+
+/// Local proxy configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelConfig {
-    pub id: String,
-    pub name: String,
-    pub provider: String,
-    #[serde(rename = "apiEndpoint")]
-    pub api_endpoint: String,
-    #[serde(rename = "apiKey")]
-    pub api_key: String,
-    #[serde(rename = "inputPrice")]
-    pub input_price: f64,
-    #[serde(rename = "outputPrice")]
-    pub output_price: f64,
-    pub currency: String,
-    #[serde(rename = "responsePath")]
-    pub response_path: ResponsePath,
+#[serde(rename_all = "camelCase")]
+pub struct ProxyConfig {
+    pub port: u16,
+    pub enabled: bool,
 }
 
-/// 响应解析路径配置
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ResponsePath {
-    #[serde(rename = "inputTokens")]
-    pub input_tokens: String,
-    #[serde(rename = "outputTokens")]
-    pub output_tokens: String,
-    #[serde(rename = "totalTokens")]
-    pub total_tokens: String,
-}
-
-/// 用量记录
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UsageRecord {
-    pub timestamp: i64,
-    #[serde(rename = "inputTokens")]
-    pub input_tokens: u64,
-    #[serde(rename = "outputTokens")]
-    pub output_tokens: u64,
-    #[serde(rename = "totalTokens")]
-    pub total_tokens: u64,
-    pub cost: f64,
-}
-
-/// 今日统计
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DailyStats {
-    #[serde(rename = "inputTokens")]
-    pub input_tokens: u64,
-    #[serde(rename = "outputTokens")]
-    pub output_tokens: u64,
-    #[serde(rename = "totalTokens")]
-    pub total_tokens: u64,
-    #[serde(rename = "requestCount")]
-    pub request_count: u32,
-    #[serde(rename = "totalCost")]
-    pub total_cost: f64,
-}
-
-/// 完整配置文件结构
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppConfig {
-    pub models: Vec<ModelConfig>,
-    #[serde(rename = "pollingInterval")]
-    pub polling_interval: u64,
-}
-
-/// 应用状态
-pub struct AppState {
-    pub config: AppConfig,
-    pub storage: crate::storage::Storage,
-    /// 当前配置文件路径（启动时解析一次，读写共用同一路径）
-    pub config_path: std::path::PathBuf,
-}
-
-impl Default for ResponsePath {
+impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
-            input_tokens: "usage.prompt_tokens".to_string(),
-            output_tokens: "usage.completion_tokens".to_string(),
-            total_tokens: "usage.total_tokens".to_string(),
+            port: DEFAULT_PROXY_PORT,
+            enabled: true,
         }
     }
+}
+
+/// Configured upstream provider routed through the local proxy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    /// One of: "openai_chat" | "openai_responses" | "anthropic_messages" | "gemini"
+    pub protocol: String,
+    pub currency: String,
+    #[serde(default = "default_true")]
+    pub inject_stream_usage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_adapter: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Daily budget configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily: Option<f64>,
+    pub currency: String,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            daily: None,
+            currency: "CNY".to_string(),
+        }
+    }
+}
+
+/// Config v2 stored at `<app_config_dir>/config.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppConfig {
+    #[serde(default = "default_config_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub providers: Vec<ProviderConfig>,
+    #[serde(default)]
+    pub budget: BudgetConfig,
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u32,
+    #[serde(default = "default_balance_refresh_minutes")]
+    pub balance_refresh_minutes: u32,
+}
+
+fn default_config_version() -> u32 {
+    CONFIG_VERSION
+}
+
+fn default_retention_days() -> u32 {
+    DEFAULT_RETENTION_DAYS
+}
+
+fn default_balance_refresh_minutes() -> u32 {
+    DEFAULT_BALANCE_REFRESH_MINUTES
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            models: Vec::new(),
-            // 默认 10 分钟轮询一次（P0-1 语义确认为“本请求用量”，避免轮询过频）
-            polling_interval: 600000,
+            version: CONFIG_VERSION,
+            proxy: ProxyConfig::default(),
+            providers: Vec::new(),
+            budget: BudgetConfig::default(),
+            retention_days: DEFAULT_RETENTION_DAYS,
+            balance_refresh_minutes: DEFAULT_BALANCE_REFRESH_MINUTES,
         }
     }
 }
 
-impl Default for DailyStats {
-    fn default() -> Self {
-        Self {
-            input_tokens: 0,
-            output_tokens: 0,
-            total_tokens: 0,
-            request_count: 0,
-            total_cost: 0.0,
-        }
-    }
+/// Provider preset returned by `list_provider_presets` (mirrors tm-core `ProviderPreset`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderPresetDto {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub protocol: String,
+    pub currency: String,
+    #[serde(default)]
+    pub inject_stream_usage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balance_adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
 }
 
-/// 每日详情（查询结果）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DailyDetail {
-    pub date: String,
-    #[serde(rename = "inputTokens")]
-    pub input_tokens: u64,
-    #[serde(rename = "outputTokens")]
-    pub output_tokens: u64,
-    #[serde(rename = "totalTokens")]
-    pub total_tokens: u64,
-    #[serde(rename = "requestCount")]
-    pub request_count: u32,
-    #[serde(rename = "totalCost")]
-    pub total_cost: f64,
-}
-
-/// 每日花费（图表用）
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DailyCost {
-    pub date: String,
+/// Input record for inserting a proxied request into SQLite.
+#[derive(Debug, Clone)]
+pub struct NewRequestRecord {
+    pub ts: i64,
+    pub tool: String,
+    pub provider_id: String,
+    pub model: String,
+    pub key_mask: String,
+    pub protocol: String,
+    pub stream: bool,
+    pub status: i32,
+    pub latency_ms: i64,
+    pub input: u64,
+    pub cached_input: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    pub reasoning: u64,
     pub cost: f64,
+    pub currency: String,
+    pub error: Option<String>,
 }
 
-/// API Key 信息
+/// Persisted request record returned by `list_requests` and emitted via `request-recorded`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApiKeyInfo {
-    #[serde(rename = "apiKeyMask")]
-    pub api_key_mask: String,
-    pub provider: String,
-}
-
-/// 请求记录条目
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecordItem {
+#[serde(rename_all = "camelCase")]
+pub struct RequestRecord {
     pub id: i64,
-    pub timestamp: i64,
-    #[serde(rename = "inputTokens")]
-    pub input_tokens: u64,
-    #[serde(rename = "outputTokens")]
-    pub output_tokens: u64,
-    #[serde(rename = "totalTokens")]
-    pub total_tokens: u64,
+    pub ts: i64,
+    pub tool: String,
+    pub provider_id: String,
+    pub model: String,
+    pub key_mask: String,
+    pub protocol: String,
+    pub stream: bool,
+    pub status: i32,
+    pub latency_ms: i64,
+    pub input: u64,
+    pub cached_input: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    pub reasoning: u64,
     pub cost: f64,
-    pub ignored: bool,
+    pub currency: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
-/// 清理统计
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CleanupStats {
-    #[serde(rename = "recordCount")]
-    pub record_count: u32,
-    #[serde(rename = "totalCost")]
-    pub total_cost: f64,
-    #[serde(rename = "cutoffDate")]
-    pub cutoff_date: String,
+/// Input record for inserting a balance snapshot into SQLite.
+#[derive(Debug, Clone)]
+pub struct NewBalanceSnapshot {
+    pub ts: i64,
+    pub provider_id: String,
+    pub currency: String,
+    pub balance: f64,
+    pub raw_json: String,
 }
 
-/// 调试日志
+/// Persisted balance snapshot returned by `get_balances` / `refresh_balances`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DebugLog {
+#[serde(rename_all = "camelCase")]
+pub struct BalanceSnapshot {
     pub id: i64,
-    pub timestamp: i64,
-    pub level: String,
-    pub module: String,
-    pub message: String,
-    pub detail: String,
-    #[serde(rename = "userId")]
-    pub user_id: String,
+    pub ts: i64,
+    pub provider_id: String,
+    pub currency: String,
+    pub balance: f64,
+    pub raw_json: String,
 }
 
-/// 日志统计
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LogStats {
-    pub total: u32,
-    pub errors: u32,
-    pub warnings: u32,
-    pub info: u32,
+/// Query parameters for `list_requests`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListRequestsParams {
+    pub limit: Option<u32>,
+    /// Cursor pagination: returns records with `id < before`.
+    pub before: Option<i64>,
+    pub provider_id: Option<String>,
+    pub tool: Option<String>,
 }
 
-/// 查询参数
+/// Totals grouped strictly by currency (never adds different currencies).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QueryParams {
-    pub dimension: String,      // "api" | "model" | "total"
-    pub filter: Option<String>, // provider名称 或 model_id
-    pub date: String,           // "2024-01-15"
+#[serde(rename_all = "camelCase")]
+pub struct CurrencyTotal {
+    pub currency: String,
+    pub cost: f64,
+    pub requests: u64,
+    pub input: u64,
+    pub cached_input: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    pub reasoning: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolBreakdown {
+    pub tool: String,
+    pub currency: String,
+    pub cost: f64,
+    pub requests: u64,
+    pub input: u64,
+    pub output: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderBreakdown {
+    pub provider_id: String,
+    pub currency: String,
+    pub cost: f64,
+    pub requests: u64,
+    pub input: u64,
+    pub output: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelBreakdown {
+    pub model: String,
+    pub provider_id: String,
+    pub currency: String,
+    pub cost: f64,
+    pub requests: u64,
+    pub input: u64,
+    pub output: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DailyBucket {
+    pub date: String,
+    pub currency: String,
+    pub cost: f64,
+    pub requests: u64,
+    pub input: u64,
+    pub cached_input: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    pub reasoning: u64,
+}
+
+/// Aggregated overview response for `get_overview(range)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overview {
+    pub range: String,
+    pub since_ts: i64,
+    pub total_requests: u64,
+    pub total_errors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_request_ts: Option<i64>,
+    pub totals_by_currency: Vec<CurrencyTotal>,
+    pub by_tool: Vec<ToolBreakdown>,
+    pub by_provider: Vec<ProviderBreakdown>,
+    pub by_model: Vec<ModelBreakdown>,
+    pub daily: Vec<DailyBucket>,
+}
+
+/// Status of the local proxy server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyStatus {
+    pub running: bool,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Pricing rule entry (mirrors tm-core `PricingRule` JSON schema).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PricingRuleDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub pattern: String,
+    pub currency: String,
+    #[serde(default)]
+    pub input: Option<f64>,
+    #[serde(default, rename = "input_cache_hit")]
+    pub input_cache_hit: Option<f64>,
+    #[serde(default, rename = "cache_write")]
+    pub cache_write: Option<f64>,
+    #[serde(default)]
+    pub output: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Pricing table (mirrors tm-core `PricingTable` JSON schema).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PricingTableDto {
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub rules: Vec<PricingRuleDto>,
+}
+
+/// Shared application state managed by Tauri.
+///
+/// `Storage` wraps its SQLite connection in a `Mutex`, so `@proxy` and `@balance`
+/// can clone `Arc<Storage>` directly without holding the config lock across awaits.
+pub struct AppState {
+    pub config: RwLock<AppConfig>,
+    pub storage: Arc<crate::storage::Storage>,
+    pub config_path: PathBuf,
+    pub pricing_path: PathBuf,
+    pub proxy_status: RwLock<ProxyStatus>,
 }

@@ -1,260 +1,371 @@
 import { create } from 'zustand';
-import { invoke } from '@tauri-apps/api/tauri';
-import type { ModelConfig, DailyStats, DockSide, EdgeState } from '../types';
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import {
+  EVENTS,
+  type AppConfig,
+  type BalanceSnapshot,
+  type BalancesUpdatedEvent,
+  type DockSide,
+  type EdgeState,
+  type ListRequestsParams,
+  type Overview,
+  type OverviewRange,
+  type PricingTable,
+  type ProviderConfig,
+  type ProviderPreset,
+  type ProxyStatus,
+  type ProxyStatusEvent,
+  type RequestRecordedEvent,
+  type RequestRecord,
+} from '../types';
 
-// 历史查询相关类型
-interface DailyDetail {
-  date: string;
-  inputTokens: number;
-  outputTokens: number;
-  totalTokens: number;
-  requestCount: number;
-  totalCost: number;
-}
+const DEFAULT_CONFIG: AppConfig = {
+  version: 2,
+  proxy: { port: 17321, enabled: true },
+  providers: [],
+  budget: { currency: 'CNY' },
+  retentionDays: 90,
+  balanceRefreshMinutes: 15,
+};
 
-interface DailyCost {
-  date: string;
-  cost: number;
-}
+const DEFAULT_PROXY_STATUS: ProxyStatus = {
+  running: false,
+  port: 17321,
+};
 
-interface ApiKeyInfo {
-  apiKeyMask: string;
-  provider: string;
-}
-
-interface RecordItem {
-  id: number;
-  timestamp: number;
-  inputTokens: number;
-  outputTokens: number;
-  totalTokens: number;
-  cost: number;
-  ignored: boolean;
-}
-
-interface QueryParams {
-  dimension: 'api' | 'model' | 'total';
-  filter?: string;
-  date: string;
-}
+const toErrorMessage = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
 
 interface AppState {
-  // 模型列表
-  models: ModelConfig[];
-  // 各模型今日统计
-  stats: Record<string, DailyStats>;
-  // 各模型最近一次轮询状态（成功/失败）
-  pollStatus: Record<string, { ok: boolean; error?: string }>;
-  // 当前选中的模型ID
-  selectedModelId: string | null;
-  // 贴边状态
+  // Window / overlay UI state
   edgeState: EdgeState;
-  // 贴边方向（窗口靠在屏幕哪一侧）：决定展开时向哪边生长
   dockSide: DockSide;
-  // 是否正在拖动窗口：拖动期间不响应“鼠标移出 → 自动收起”
   dragging: boolean;
-  // “添加/编辑模型”子窗口是否打开：打开期间主窗口保持展开，不自动收起
-  childWindowOpen: boolean;
 
-  // 历史查询相关
-  queryDimension: 'api' | 'model' | 'total';
-  queryFilter: string | null;
-  selectedDate: string;
-  dailyDetail: DailyDetail | null;
-  dailyCosts: DailyCost[];
-  apiKeyList: ApiKeyInfo[];
-  dailyRecords: RecordItem[];
-  showIgnored: boolean;
+  // v2 data state
+  config: AppConfig;
+  presets: ProviderPreset[];
+  overview: Overview | null;
+  overviewRange: OverviewRange;
+  requests: RequestRecord[];
+  balances: BalanceSnapshot[];
+  proxyStatus: ProxyStatus;
+  pricing: PricingTable;
+  autostart: boolean;
 
-  // Actions
-  fetchModels: () => Promise<void>;
-  fetchAllStats: () => Promise<void>;
-  deleteModel: (id: string) => Promise<void>;
-  setSelectedModel: (id: string | null) => void;
+  // Async feedback
+  loading: boolean;
+  error: string | null;
+
+  // Window actions
   setEdgeState: (state: EdgeState) => void;
   setDockSide: (side: DockSide) => void;
   setDragging: (dragging: boolean) => void;
-  setChildWindowOpen: (open: boolean) => void;
-  setPollStatus: (id: string, status: { ok: boolean; error?: string }) => void;
+  clearError: () => void;
 
-  // 历史查询 Actions
-  setQueryDimension: (dimension: 'api' | 'model' | 'total') => void;
-  setQueryFilter: (filter: string | null) => void;
-  setSelectedDate: (date: string) => void;
-  setShowIgnored: (show: boolean) => void;
-  fetchDailyDetail: () => Promise<void>;
-  fetchDailyCosts: (days: number) => Promise<void>;
-  fetchApiKeyList: () => Promise<void>;
-  fetchDailyRecords: () => Promise<void>;
-  ignoreRecord: (recordId: number) => Promise<void>;
-  unignoreRecord: (recordId: number) => Promise<void>;
+  // Contract command actions
+  fetchConfig: () => Promise<void>;
+  saveConfig: (config: AppConfig) => Promise<void>;
+  fetchPresets: () => Promise<void>;
+  upsertProvider: (provider: ProviderConfig) => Promise<void>;
+  deleteProvider: (id: string) => Promise<void>;
+
+  setOverviewRange: (range: OverviewRange) => void;
+  fetchOverview: (range?: OverviewRange) => Promise<void>;
+  fetchRequests: (params?: ListRequestsParams) => Promise<void>;
+
+  fetchProxyStatus: () => Promise<void>;
+  restartProxy: () => Promise<void>;
+
+  fetchBalances: () => Promise<void>;
+  refreshBalances: () => Promise<void>;
+  setBalanceKey: (providerId: string, key: string) => Promise<void>;
+  clearBalanceKey: (providerId: string) => Promise<void>;
+
+  fetchPricing: () => Promise<void>;
+  savePricing: (pricing: PricingTable) => Promise<void>;
+
+  exportCsv: (range: OverviewRange) => Promise<string>;
+
+  fetchAutostart: () => Promise<void>;
+  setAutostart: (enabled: boolean) => Promise<void>;
+
+  // Live event subscriptions
+  subscribeEvents: () => () => void;
 }
 
 export const useStore = create<AppState>((set, get) => ({
-  models: [],
-  stats: {},
-  pollStatus: {},
-  selectedModelId: null,
   edgeState: 'docked',
   dockSide: 'right',
   dragging: false,
-  childWindowOpen: false,
 
-  // 历史查询状态
-  queryDimension: 'total',
-  queryFilter: null,
-  selectedDate: new Date().toISOString().split('T')[0], // 默认今天
-  dailyDetail: null,
-  dailyCosts: [],
-  apiKeyList: [],
-  dailyRecords: [],
-  showIgnored: false,
+  config: DEFAULT_CONFIG,
+  presets: [],
+  overview: null,
+  overviewRange: 'today',
+  requests: [],
+  balances: [],
+  proxyStatus: DEFAULT_PROXY_STATUS,
+  pricing: { updatedAt: '', rules: [] },
+  autostart: false,
 
-  fetchModels: async () => {
-    try {
-      const models = await invoke<ModelConfig[]>('get_models');
-      set({ models });
-      // 如果没有选中模型，默认选中第一个
-      if (!get().selectedModelId && models.length > 0) {
-        set({ selectedModelId: models[0].id });
-      }
-    } catch (e) {
-      console.error('获取模型列表失败:', e);
-    }
-  },
+  loading: false,
+  error: null,
 
-  fetchAllStats: async () => {
-    try {
-      const stats = await invoke<Record<string, DailyStats>>('get_all_daily_stats');
-      set({ stats });
-    } catch (e) {
-      console.error('获取统计数据失败:', e);
-    }
-  },
-
-  deleteModel: async (id: string) => {
-    try {
-      await invoke('delete_model', { id });
-      await get().fetchModels();
-      // 如果删除的是当前选中的模型，重置选择
-      if (get().selectedModelId === id) {
-        const models = get().models;
-        set({ selectedModelId: models.length > 0 ? models[0].id : null });
-      }
-    } catch (e) {
-      console.error('删除模型失败:', e);
-    }
-  },
-
-  setSelectedModel: (id) => set({ selectedModelId: id }),
-  setEdgeState: (state) => set({ edgeState: state }),
-  setDockSide: (side) => set({ dockSide: side }),
+  setEdgeState: (edgeState) => set({ edgeState }),
+  setDockSide: (dockSide) => set({ dockSide }),
   setDragging: (dragging) => set({ dragging }),
-  setChildWindowOpen: (open) => set({ childWindowOpen: open }),
-  setPollStatus: (id, status) =>
-    set(s => ({ pollStatus: { ...s.pollStatus, [id]: status } })),
+  clearError: () => set({ error: null }),
 
-  // 历史查询 Actions
-  setQueryDimension: (dimension) => {
-    set({ queryDimension: dimension, queryFilter: null });
-    // 自动刷新数据
-    get().fetchDailyDetail();
-    get().fetchDailyRecords();
-  },
-
-  setQueryFilter: (filter) => {
-    set({ queryFilter: filter });
-    // 自动刷新数据
-    get().fetchDailyDetail();
-    get().fetchDailyRecords();
-  },
-
-  setSelectedDate: (date) => {
-    set({ selectedDate: date });
-    // 自动刷新数据
-    get().fetchDailyDetail();
-    get().fetchDailyRecords();
-  },
-
-  setShowIgnored: (show) => {
-    set({ showIgnored: show });
-    get().fetchDailyRecords();
-  },
-
-  fetchDailyDetail: async () => {
-    const { queryDimension, queryFilter, selectedDate } = get();
+  fetchConfig: async () => {
     try {
-      const detail = await invoke<DailyDetail>('query_usage_detail', {
-        params: {
-          dimension: queryDimension,
-          filter: queryFilter,
-          date: selectedDate,
-        },
+      const config = await invoke<AppConfig>('get_config');
+      set({ config, error: null });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+    }
+  },
+
+  saveConfig: async (config) => {
+    set({ loading: true, error: null });
+    try {
+      const saved = await invoke<AppConfig>('save_config', { config });
+      set({ config: saved });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+      throw e;
+    } finally {
+      set({ loading: false });
+    }
+  },
+
+  fetchPresets: async () => {
+    try {
+      const presets = await invoke<ProviderPreset[]>('list_provider_presets');
+      set({ presets });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+    }
+  },
+
+  upsertProvider: async (provider) => {
+    set({ loading: true, error: null });
+    try {
+      const config = await invoke<AppConfig>('upsert_provider', { provider });
+      set({ config });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+      throw e;
+    } finally {
+      set({ loading: false });
+    }
+  },
+
+  deleteProvider: async (id) => {
+    set({ loading: true, error: null });
+    try {
+      const config = await invoke<AppConfig>('delete_provider', { id });
+      set({ config });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+      throw e;
+    } finally {
+      set({ loading: false });
+    }
+  },
+
+  setOverviewRange: (range) => {
+    set({ overviewRange: range });
+    void get().fetchOverview(range);
+  },
+
+  fetchOverview: async (range) => {
+    const targetRange = range ?? get().overviewRange;
+    try {
+      const overview = await invoke<Overview>('get_overview', { range: targetRange });
+      set({ overview, error: null });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+    }
+  },
+
+  fetchRequests: async (params) => {
+    try {
+      const requests = await invoke<RequestRecord[]>('list_requests', {
+        params: params ?? { limit: 50 },
       });
-      set({ dailyDetail: detail });
+      set({ requests, error: null });
     } catch (e) {
-      console.error('获取每日详情失败:', e);
-      set({ dailyDetail: null });
+      set({ error: toErrorMessage(e) });
     }
   },
 
-  fetchDailyCosts: async (days: number) => {
-    const { queryDimension, queryFilter } = get();
+  fetchProxyStatus: async () => {
     try {
-      const costs = await invoke<DailyCost[]>('get_daily_costs', {
-        dimension: queryDimension,
-        filter: queryFilter,
-        days,
-      });
-      set({ dailyCosts: costs });
+      const proxyStatus = await invoke<ProxyStatus>('get_proxy_status');
+      set({ proxyStatus });
     } catch (e) {
-      console.error('获取每日花费失败:', e);
+      set({ error: toErrorMessage(e) });
     }
   },
 
-  fetchApiKeyList: async () => {
+  restartProxy: async () => {
+    set({ loading: true, error: null });
     try {
-      const list = await invoke<ApiKeyInfo[]>('get_api_key_list');
-      set({ apiKeyList: list });
+      const proxyStatus = await invoke<ProxyStatus>('restart_proxy');
+      set({ proxyStatus });
     } catch (e) {
-      console.error('获取API Key列表失败:', e);
+      set({ error: toErrorMessage(e) });
+      throw e;
+    } finally {
+      set({ loading: false });
     }
   },
 
-  fetchDailyRecords: async () => {
-    const { queryDimension, queryFilter, selectedDate, showIgnored } = get();
+  fetchBalances: async () => {
     try {
-      const records = await invoke<RecordItem[]>('get_daily_records', {
-        dimension: queryDimension,
-        filter: queryFilter,
-        date: selectedDate,
-        showIgnored,
-      });
-      set({ dailyRecords: records });
+      const balances = await invoke<BalanceSnapshot[]>('get_balances');
+      set({ balances });
     } catch (e) {
-      console.error('获取每日记录失败:', e);
+      set({ error: toErrorMessage(e) });
     }
   },
 
-  ignoreRecord: async (recordId: number) => {
+  refreshBalances: async () => {
+    set({ loading: true, error: null });
     try {
-      await invoke('ignore_record', { recordId });
-      // 刷新数据
-      get().fetchDailyDetail();
-      get().fetchDailyRecords();
+      const balances = await invoke<BalanceSnapshot[]>('refresh_balances');
+      set({ balances });
     } catch (e) {
-      console.error('忽略记录失败:', e);
+      set({ error: toErrorMessage(e) });
+      throw e;
+    } finally {
+      set({ loading: false });
     }
   },
 
-  unignoreRecord: async (recordId: number) => {
+  setBalanceKey: async (providerId, key) => {
+    set({ loading: true, error: null });
     try {
-      await invoke('unignore_record', { recordId });
-      // 刷新数据
-      get().fetchDailyDetail();
-      get().fetchDailyRecords();
+      await invoke('set_balance_key', { providerId, key });
     } catch (e) {
-      console.error('取消忽略失败:', e);
+      set({ error: toErrorMessage(e) });
+      throw e;
+    } finally {
+      set({ loading: false });
     }
+  },
+
+  clearBalanceKey: async (providerId) => {
+    set({ loading: true, error: null });
+    try {
+      await invoke('clear_balance_key', { providerId });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+      throw e;
+    } finally {
+      set({ loading: false });
+    }
+  },
+
+  fetchPricing: async () => {
+    try {
+      const pricing = await invoke<PricingTable>('get_pricing');
+      set({ pricing });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+    }
+  },
+
+  savePricing: async (pricing) => {
+    set({ loading: true, error: null });
+    try {
+      const saved = await invoke<PricingTable>('save_pricing', { pricing });
+      set({ pricing: saved });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+      throw e;
+    } finally {
+      set({ loading: false });
+    }
+  },
+
+  exportCsv: async (range) => {
+    try {
+      return await invoke<string>('export_csv', { range });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+      throw e;
+    }
+  },
+
+  fetchAutostart: async () => {
+    try {
+      const autostart = await invoke<boolean>('get_autostart');
+      set({ autostart });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+    }
+  },
+
+  setAutostart: async (enabled) => {
+    try {
+      const autostart = await invoke<boolean>('set_autostart', { enabled });
+      set({ autostart, error: null });
+    } catch (e) {
+      set({ error: toErrorMessage(e) });
+      throw e;
+    }
+  },
+
+  subscribeEvents: () => {
+    let disposed = false;
+    const unlisteners: UnlistenFn[] = [];
+
+    const register = (promise: Promise<UnlistenFn>) => {
+      promise
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisteners.push(fn);
+        })
+        .catch(() => {
+          /* ignore listener failure during unmount */
+        });
+    };
+
+    register(
+      listen<RequestRecordedEvent>(EVENTS.REQUEST_RECORDED, (event) => {
+        const rec = event.payload;
+        if (!rec) return;
+        set((state) => ({
+          requests: [rec, ...state.requests.filter((r) => r.id !== rec.id)].slice(0, 200),
+        }));
+        void get().fetchOverview();
+      }),
+    );
+
+    register(
+      listen<BalancesUpdatedEvent>(EVENTS.BALANCES_UPDATED, (event) => {
+        if (Array.isArray(event.payload)) {
+          set({ balances: event.payload });
+        } else {
+          void get().fetchBalances();
+        }
+      }),
+    );
+
+    register(
+      listen<ProxyStatusEvent>(EVENTS.PROXY_STATUS, (event) => {
+        if (event.payload) {
+          set({ proxyStatus: event.payload });
+        }
+      }),
+    );
+
+    return () => {
+      disposed = true;
+      for (const fn of unlisteners) fn();
+    };
   },
 }));

@@ -1,565 +1,743 @@
-use rusqlite::{Connection, params};
 use crate::models::*;
+use chrono::{DateTime, Duration, Local};
+use rusqlite::{params, params_from_iter, types::Value, Connection, Row};
 use std::path::PathBuf;
-use chrono::{Local, NaiveDate, Datelike};
+use std::sync::Mutex;
 
+/// Thread-safe SQLite v2 storage (`tokenmeter.db`).
 pub struct Storage {
-    conn: Connection,
+    conn: Mutex<Connection>,
 }
 
 impl Storage {
-    /// 打开或创建数据库
+    /// Open or create `tokenmeter.db` and initialize the v2 schema and indexes.
     pub fn new(db_path: PathBuf) -> Result<Self, String> {
-        log::info!("正在打开数据库: {}", db_path.display());
-        
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create data directory {}: {e}", parent.display()))?;
+            }
+        }
+
         let conn = Connection::open(&db_path)
-            .map_err(|e| {
-                let error_msg = format!("打开数据库失败: {}", e);
-                log::error!("{}", error_msg);
-                
-                // 分析数据库错误
-                if e.to_string().contains("permission") || e.to_string().contains("access") {
-                    log::error!("可能原因: 数据库文件权限被拒绝");
-                    log::error!("  1. 检查文件是否被其他程序占用");
-                    log::error!("  2. 检查杀毒软件是否拦截");
-                    log::error!("  3. 检查目录写入权限");
-                } else if e.to_string().contains("locked") {
-                    log::error!("可能原因: 数据库文件被锁定");
-                    log::error!("  1. 关闭其他可能使用该数据库的程序");
-                    log::error!("  2. 重启应用程序");
-                } else if e.to_string().contains("corrupt") {
-                    log::error!("可能原因: 数据库文件损坏");
-                    log::error!("  1. 删除数据库文件重新创建");
-                }
-                
-                error_msg
-            })?;
-        
-        log::info!("数据库打开成功，正在初始化表结构...");
-        
-        // 初始化表结构
-        conn.execute_batch("
-            CREATE TABLE IF NOT EXISTS usage_records (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                model_id      TEXT NOT NULL,
-                provider      TEXT NOT NULL DEFAULT '',
-                api_key_mask  TEXT NOT NULL DEFAULT '',
-                timestamp     INTEGER NOT NULL,
-                input_tokens  INTEGER NOT NULL DEFAULT 0,
-                output_tokens INTEGER NOT NULL DEFAULT 0,
-                total_tokens  INTEGER NOT NULL DEFAULT 0,
-                cost          REAL NOT NULL DEFAULT 0.0,
-                ignored       INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_model_ts ON usage_records(model_id, timestamp);
-            CREATE INDEX IF NOT EXISTS idx_provider_ts ON usage_records(provider, timestamp);
-            CREATE INDEX IF NOT EXISTS idx_date ON usage_records(timestamp);
+            .map_err(|e| format!("Failed to open database {}: {e}", db_path.display()))?;
 
-            CREATE TABLE IF NOT EXISTS debug_logs (
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
+
+            CREATE TABLE IF NOT EXISTS requests (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts           INTEGER NOT NULL,
+                tool         TEXT NOT NULL,
+                provider_id  TEXT NOT NULL,
+                model        TEXT NOT NULL,
+                key_mask     TEXT NOT NULL,
+                protocol     TEXT NOT NULL,
+                stream       INTEGER NOT NULL,
+                status       INTEGER NOT NULL,
+                latency_ms   INTEGER NOT NULL,
+                input        INTEGER NOT NULL,
+                cached_input INTEGER NOT NULL,
+                cache_write  INTEGER NOT NULL,
+                output       INTEGER NOT NULL,
+                reasoning    INTEGER NOT NULL,
+                cost         REAL NOT NULL,
+                currency     TEXT NOT NULL,
+                error        TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
+            CREATE INDEX IF NOT EXISTS idx_requests_provider ON requests(provider_id);
+            CREATE INDEX IF NOT EXISTS idx_requests_tool ON requests(tool);
+
+            CREATE TABLE IF NOT EXISTS balance_snapshots (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp   INTEGER NOT NULL,
-                level       TEXT NOT NULL DEFAULT 'ERROR',
-                module      TEXT NOT NULL DEFAULT '',
-                message     TEXT NOT NULL,
-                detail      TEXT DEFAULT '',
-                user_id     TEXT NOT NULL DEFAULT 'default'
+                ts          INTEGER NOT NULL,
+                provider_id TEXT NOT NULL,
+                currency    TEXT NOT NULL,
+                balance     REAL NOT NULL,
+                raw_json    TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_log_ts ON debug_logs(timestamp);
-            CREATE INDEX IF NOT EXISTS idx_log_level ON debug_logs(level);
-        ").map_err(|e| {
-            let error_msg = format!("初始化数据库表结构失败: {}", e);
-            log::error!("{}", error_msg);
-            error_msg
-        })?;
-        
-        log::info!("数据库表结构初始化完成");
-        Ok(Self { conn })
-    }
+            CREATE INDEX IF NOT EXISTS idx_balance_provider_ts ON balance_snapshots(provider_id, ts);
+            ",
+        )
+        .map_err(|e| format!("Failed to initialize database schema: {e}"))?;
 
-    /// 插入一条用量记录
-    pub fn insert_record(&self, model_id: &str, provider: &str, api_key: &str, record: &UsageRecord) -> Result<(), String> {
-        // 对 API Key 做掩码处理：只保留前6位和后4位
-        let masked_key = mask_api_key(api_key);
-        
-        self.conn.execute(
-            "INSERT INTO usage_records (model_id, provider, api_key_mask, timestamp, input_tokens, output_tokens, total_tokens, cost, ignored)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
-            params![model_id, provider, masked_key, record.timestamp, record.input_tokens, record.output_tokens, record.total_tokens, record.cost],
-        ).map_err(|e| {
-            let error_msg = format!("插入记录失败: {}", e);
-            log::error!("{}", error_msg);
-            log::error!("模型: {}, Provider: {}, 时间: {}", model_id, provider, record.timestamp);
-            
-            // 分析数据库错误
-            if e.to_string().contains("disk") || e.to_string().contains("full") {
-                log::error!("可能原因: 磁盘空间不足");
-                log::error!("  1. 清理磁盘空间");
-                log::error!("  2. 删除旧的数据库文件");
-            } else if e.to_string().contains("locked") || e.to_string().contains("busy") {
-                log::error!("可能原因: 数据库被锁定");
-                log::error!("  1. 关闭其他可能使用该数据库的程序");
-                log::error!("  2. 重启应用程序");
-            } else if e.to_string().contains("constraint") {
-                log::error!("可能原因: 数据约束冲突");
-                log::error!("  1. 检查数据是否重复");
-                log::error!("  2. 检查字段是否为空");
-            }
-            
-            error_msg
-        })?;
-        
-        Ok(())
-    }
-
-    /// 查询指定日期的汇总（按维度）
-    pub fn query_daily_detail(&self, dimension: &str, filter: Option<&str>, date: &str) -> Result<DailyDetail, String> {
-        // 解析日期为时间戳范围
-        let (start_ts, end_ts) = parse_date_range(date)?;
-        
-        let sql = match dimension {
-            "api" => {
-                // 按 API Key 查询
-                let api_key_mask = filter.unwrap_or("");
-                "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), 
-                        COALESCE(SUM(total_tokens), 0), COUNT(*), COALESCE(SUM(cost), 0.0)
-                 FROM usage_records 
-                 WHERE api_key_mask = ?1 AND timestamp >= ?2 AND timestamp < ?3 AND ignored = 0"
-            }
-            "model" => {
-                // 按模型查询
-                let model_id = filter.unwrap_or("");
-                "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), 
-                        COALESCE(SUM(total_tokens), 0), COUNT(*), COALESCE(SUM(cost), 0.0)
-                 FROM usage_records 
-                 WHERE model_id = ?1 AND timestamp >= ?2 AND timestamp < ?3 AND ignored = 0"
-            }
-            "total" => {
-                // 总计
-                "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), 
-                        COALESCE(SUM(total_tokens), 0), COUNT(*), COALESCE(SUM(cost), 0.0)
-                 FROM usage_records 
-                 WHERE timestamp >= ?1 AND timestamp < ?2 AND ignored = 0"
-            }
-            _ => return Err("无效的查询维度".to_string()),
-        };
-
-        let result = if dimension == "total" {
-            self.conn.query_row(sql, params![start_ts, end_ts], |row| {
-                Ok(DailyDetail {
-                    date: date.to_string(),
-                    input_tokens: row.get(0)?,
-                    output_tokens: row.get(1)?,
-                    total_tokens: row.get(2)?,
-                    request_count: row.get(3)?,
-                    total_cost: row.get(4)?,
-                })
-            })
-        } else {
-            self.conn.query_row(sql, params![filter.unwrap_or(""), start_ts, end_ts], |row| {
-                Ok(DailyDetail {
-                    date: date.to_string(),
-                    input_tokens: row.get(0)?,
-                    output_tokens: row.get(1)?,
-                    total_tokens: row.get(2)?,
-                    request_count: row.get(3)?,
-                    total_cost: row.get(4)?,
-                })
-            })
-        };
-
-        result.map_err(|e| format!("查询失败: {}", e))
-    }
-
-    /// 获取近N天的每日花费
-    pub fn get_daily_costs(&self, dimension: &str, filter: Option<&str>, days: u32) -> Result<Vec<DailyCost>, String> {
-        let today = Local::now().date_naive();
-        let mut costs = Vec::new();
-        
-        for i in 0..days {
-            let date = today - chrono::Duration::days(i as i64);
-            let date_str = date.format("%Y-%m-%d").to_string();
-            
-            if let Ok(detail) = self.query_daily_detail(dimension, filter, &date_str) {
-                costs.push(DailyCost {
-                    date: date.format("%m-%d").to_string(),
-                    cost: detail.total_cost,
-                });
-            }
-        }
-        
-        costs.reverse(); // 按日期正序
-        Ok(costs)
-    }
-
-    /// 获取所有 API Key 列表（用于下拉选择）
-    pub fn get_api_key_list(&self) -> Result<Vec<ApiKeyInfo>, String> {
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT api_key_mask, provider FROM usage_records ORDER BY provider, api_key_mask"
-        ).map_err(|e| format!("准备查询失败: {}", e))?;
-        
-        let rows = stmt.query_map([], |row| {
-            Ok(ApiKeyInfo {
-                api_key_mask: row.get(0)?,
-                provider: row.get(1)?,
-            })
-        }).map_err(|e| format!("查询失败: {}", e))?;
-        
-        let mut result = Vec::new();
-        for row in rows {
-            result.push(row.map_err(|e| format!("读取行失败: {}", e))?);
-        }
-        
-        Ok(result)
-    }
-
-    /// 标记记录为忽略
-    pub fn ignore_record(&self, record_id: i64) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE usage_records SET ignored = 1 WHERE id = ?1",
-            params![record_id],
-        ).map_err(|e| format!("忽略记录失败: {}", e))?;
-        Ok(())
-    }
-
-    /// 取消忽略
-    pub fn unignore_record(&self, record_id: i64) -> Result<(), String> {
-        self.conn.execute(
-            "UPDATE usage_records SET ignored = 0 WHERE id = ?1",
-            params![record_id],
-        ).map_err(|e| format!("取消忽略失败: {}", e))?;
-        Ok(())
-    }
-
-    /// 获取指定日期的请求列表（用于显示和忽略操作）
-    pub fn get_daily_records(&self, dimension: &str, filter: Option<&str>, date: &str, show_ignored: bool) -> Result<Vec<RecordItem>, String> {
-        let (start_ts, end_ts) = parse_date_range(date)?;
-        
-        let ignored_filter = if show_ignored { "" } else { "AND ignored = 0" };
-        
-        let sql = match dimension {
-            "api" => {
-                format!(
-                    "SELECT id, timestamp, input_tokens, output_tokens, total_tokens, cost, ignored
-                     FROM usage_records 
-                     WHERE api_key_mask = ?1 AND timestamp >= ?2 AND timestamp < ?3 {}
-                     ORDER BY timestamp DESC",
-                    ignored_filter
-                )
-            }
-            "model" => {
-                format!(
-                    "SELECT id, timestamp, input_tokens, output_tokens, total_tokens, cost, ignored
-                     FROM usage_records 
-                     WHERE model_id = ?1 AND timestamp >= ?2 AND timestamp < ?3 {}
-                     ORDER BY timestamp DESC",
-                    ignored_filter
-                )
-            }
-            "total" => {
-                format!(
-                    "SELECT id, timestamp, input_tokens, output_tokens, total_tokens, cost, ignored
-                     FROM usage_records 
-                     WHERE timestamp >= ?1 AND timestamp < ?2 {}
-                     ORDER BY timestamp DESC",
-                    ignored_filter
-                )
-            }
-            _ => return Err("无效的查询维度".to_string()),
-        };
-
-        let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("准备查询失败: {}", e))?;
-        
-        // Build query parameters based on dimension
-        let query_params: Vec<Box<dyn rusqlite::types::ToSql>> = if dimension == "total" {
-            vec![Box::new(start_ts), Box::new(end_ts)]
-        } else {
-            vec![Box::new(filter.unwrap_or("").to_string()), Box::new(start_ts), Box::new(end_ts)]
-        };
-        
-        let rows = stmt.query_map(rusqlite::params_from_iter(query_params.iter()), |row| {
-            Ok(RecordItem {
-                id: row.get(0)?,
-                timestamp: row.get(1)?,
-                input_tokens: row.get(2)?,
-                output_tokens: row.get(3)?,
-                total_tokens: row.get(4)?,
-                cost: row.get(5)?,
-                ignored: row.get::<_, i32>(6)? == 1,
-            })
-        }).map_err(|e| format!("查询失败: {}", e))?;
-
-        let mut result = Vec::new();
-        for row in rows {
-            result.push(row.map_err(|e| format!("读取行失败: {}", e))?);
-        }
-        
-        Ok(result)
-    }
-
-    /// 导出指定月份的数据为 CSV
-    pub fn export_month_csv(&self, year: i32, month: u32) -> Result<String, String> {
-        let start_date = NaiveDate::from_ymd_opt(year, month, 1)
-            .ok_or("无效日期")?;
-        let end_date = if month == 12 {
-            NaiveDate::from_ymd_opt(year + 1, 1, 1).ok_or("无效日期")?
-        } else {
-            NaiveDate::from_ymd_opt(year, month + 1, 1).ok_or("无效日期")?
-        };
-        
-        let start_ts = start_date.and_hms_opt(0, 0, 0).unwrap().and_local_timezone(Local).unwrap().timestamp();
-        let end_ts = end_date.and_hms_opt(0, 0, 0).unwrap().and_local_timezone(Local).unwrap().timestamp();
-        
-        let mut stmt = self.conn.prepare(
-            "SELECT model_id, provider, api_key_mask, timestamp, input_tokens, output_tokens, total_tokens, cost, ignored
-             FROM usage_records 
-             WHERE timestamp >= ?1 AND timestamp < ?2
-             ORDER BY timestamp"
-        ).map_err(|e| format!("准备查询失败: {}", e))?;
-        
-        let rows = stmt.query_map(params![start_ts, end_ts], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, u64>(4)?,
-                row.get::<_, u64>(5)?,
-                row.get::<_, u64>(6)?,
-                row.get::<_, f64>(7)?,
-                row.get::<_, i32>(8)? == 1,
-            ))
-        }).map_err(|e| format!("查询失败: {}", e))?;
-        
-        let mut csv = String::from("模型ID,Provider,API Key,时间,输入Token,输出Token,总Token,花费,已忽略
-");
-        
-        for row in rows {
-            let (model_id, provider, api_key, ts, input, output, total, cost, ignored) = 
-                row.map_err(|e| format!("读取行失败: {}", e))?;
-            
-            let datetime = chrono::DateTime::from_timestamp(ts, 0)
-                .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
-                .unwrap_or_default();
-            
-            csv.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{}
-",
-                model_id, provider, api_key, datetime, input, output, total, cost,
-                if ignored { "是" } else { "否" }
-            ));
-        }
-        
-        Ok(csv)
-    }
-
-    /// 清理指定日期之前的数据
-    pub fn cleanup_before(&self, before_date: &str) -> Result<usize, String> {
-        let (start_ts, _) = parse_date_range(before_date)?;
-        let count = self.conn.execute(
-            "DELETE FROM usage_records WHERE timestamp < ?1",
-            params![start_ts],
-        ).map_err(|e| format!("清理数据失败: {}", e))?;
-        Ok(count)
-    }
-
-    /// 获取需要清理的数据统计
-    pub fn get_cleanup_stats(&self, months_to_keep: u32) -> Result<CleanupStats, String> {
-        let today = Local::now().date_naive();
-        let cutoff_date = today - chrono::Duration::days((months_to_keep * 30) as i64);
-        let cutoff_ts = cutoff_date.and_hms_opt(0, 0, 0).unwrap().and_local_timezone(Local).unwrap().timestamp();
-        
-        let (record_count, total_cost) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(cost), 0.0) FROM usage_records WHERE timestamp < ?1",
-            params![cutoff_ts],
-            |row| Ok((row.get::<_, i32>(0)?, row.get::<_, f64>(1)?)),
-        ).map_err(|e| format!("查询统计失败: {}", e))?;
-        
-        Ok(CleanupStats {
-            record_count: record_count as u32,
-            total_cost,
-            cutoff_date: cutoff_date.format("%Y-%m-%d").to_string(),
+        Ok(Self {
+            conn: Mutex::new(conn),
         })
     }
 
-    // ========== 日志功能 ==========
-
-    /// 记录错误日志
-    pub fn log_error(&self, module: &str, message: &str, detail: &str) -> Result<(), String> {
-        self.insert_log("ERROR", module, message, detail)
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 记录警告日志
-    pub fn log_warn(&self, module: &str, message: &str, detail: &str) -> Result<(), String> {
-        self.insert_log("WARN", module, message, detail)
-    }
-
-    /// 记录信息日志
-    pub fn log_info(&self, module: &str, message: &str, detail: &str) -> Result<(), String> {
-        self.insert_log("INFO", module, message, detail)
-    }
-
-    /// 插入日志记录
-    fn insert_log(&self, level: &str, module: &str, message: &str, detail: &str) -> Result<(), String> {
-        let timestamp = Local::now().timestamp();
-        let user_id = get_user_id();
-        
-        self.conn.execute(
-            "INSERT INTO debug_logs (timestamp, level, module, message, detail, user_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![timestamp, level, module, message, detail, user_id],
-        ).map_err(|e| format!("记录日志失败: {}", e))?;
-        
-        Ok(())
-    }
-
-    /// 查询日志（最近N条）
-    pub fn get_recent_logs(&self, limit: u32) -> Result<Vec<DebugLog>, String> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, timestamp, level, module, message, detail, user_id
-             FROM debug_logs 
-             ORDER BY timestamp DESC 
-             LIMIT ?1"
-        ).map_err(|e| format!("准备查询失败: {}", e))?;
-        
-        let rows = stmt.query_map(params![limit], |row| {
-            Ok(DebugLog {
-                id: row.get(0)?,
-                timestamp: row.get(1)?,
-                level: row.get(2)?,
-                module: row.get(3)?,
-                message: row.get(4)?,
-                detail: row.get(5)?,
-                user_id: row.get(6)?,
-            })
-        }).map_err(|e| format!("查询失败: {}", e))?;
-        
-        let mut result = Vec::new();
-        for row in rows {
-            result.push(row.map_err(|e| format!("读取行失败: {}", e))?);
+    /// Delete request and balance snapshot records older than `retention_days`.
+    pub fn cleanup_older_than_days(&self, retention_days: u32) -> Result<usize, String> {
+        if retention_days == 0 {
+            return Ok(0);
         }
-        
-        Ok(result)
+        let cutoff_ts = (Local::now() - Duration::days(retention_days as i64)).timestamp();
+        let conn = self.lock_conn();
+        let req_deleted = conn
+            .execute("DELETE FROM requests WHERE ts < ?1", params![cutoff_ts])
+            .map_err(|e| format!("Failed to clean old requests: {e}"))?;
+        let bal_deleted = conn
+            .execute(
+                "DELETE FROM balance_snapshots WHERE ts < ?1",
+                params![cutoff_ts],
+            )
+            .map_err(|e| format!("Failed to clean old balance snapshots: {e}"))?;
+        Ok(req_deleted + bal_deleted)
     }
 
-    /// 按级别过滤日志
-    pub fn get_logs_by_level(&self, level: &str, limit: u32) -> Result<Vec<DebugLog>, String> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, timestamp, level, module, message, detail, user_id
-             FROM debug_logs 
-             WHERE level = ?1
-             ORDER BY timestamp DESC 
-             LIMIT ?2"
-        ).map_err(|e| format!("准备查询失败: {}", e))?;
-        
-        let rows = stmt.query_map(params![level, limit], |row| {
-            Ok(DebugLog {
-                id: row.get(0)?,
-                timestamp: row.get(1)?,
-                level: row.get(2)?,
-                module: row.get(3)?,
-                message: row.get(4)?,
-                detail: row.get(5)?,
-                user_id: row.get(6)?,
-            })
-        }).map_err(|e| format!("查询失败: {}", e))?;
-        
-        let mut result = Vec::new();
-        for row in rows {
-            result.push(row.map_err(|e| format!("读取行失败: {}", e))?);
+    /// Insert a proxied request record and return the stored record with its generated `id`.
+    pub fn insert_request(&self, rec: &NewRequestRecord) -> Result<RequestRecord, String> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO requests (
+                ts, tool, provider_id, model, key_mask, protocol, stream,
+                status, latency_ms, input, cached_input, cache_write,
+                output, reasoning, cost, currency, error
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7,
+                ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17
+            )",
+            params![
+                rec.ts,
+                rec.tool,
+                rec.provider_id,
+                rec.model,
+                rec.key_mask,
+                rec.protocol,
+                if rec.stream { 1_i64 } else { 0_i64 },
+                rec.status,
+                rec.latency_ms,
+                rec.input as i64,
+                rec.cached_input as i64,
+                rec.cache_write as i64,
+                rec.output as i64,
+                rec.reasoning as i64,
+                rec.cost,
+                rec.currency,
+                rec.error,
+            ],
+        )
+        .map_err(|e| format!("Failed to insert request record: {e}"))?;
+
+        let id = conn.last_insert_rowid();
+        Ok(RequestRecord {
+            id,
+            ts: rec.ts,
+            tool: rec.tool.clone(),
+            provider_id: rec.provider_id.clone(),
+            model: rec.model.clone(),
+            key_mask: rec.key_mask.clone(),
+            protocol: rec.protocol.clone(),
+            stream: rec.stream,
+            status: rec.status,
+            latency_ms: rec.latency_ms,
+            input: rec.input,
+            cached_input: rec.cached_input,
+            cache_write: rec.cache_write,
+            output: rec.output,
+            reasoning: rec.reasoning,
+            cost: rec.cost,
+            currency: rec.currency.clone(),
+            error: rec.error.clone(),
+        })
+    }
+
+    /// List request records ordered newest-first with optional cursor and filters.
+    pub fn list_requests(&self, params: &ListRequestsParams) -> Result<Vec<RequestRecord>, String> {
+        let limit = params.limit.unwrap_or(50).clamp(1, 500) as i64;
+        let mut conditions = Vec::new();
+        let mut values: Vec<Value> = Vec::new();
+
+        if let Some(before) = params.before {
+            conditions.push("id < ?");
+            values.push(Value::Integer(before));
         }
-        
-        Ok(result)
+        if let Some(provider_id) = params.provider_id.as_deref().filter(|s| !s.is_empty()) {
+            conditions.push("provider_id = ?");
+            values.push(Value::Text(provider_id.to_string()));
+        }
+        if let Some(tool) = params.tool.as_deref().filter(|s| !s.is_empty()) {
+            conditions.push("tool = ?");
+            values.push(Value::Text(tool.to_string()));
+        }
+
+        let mut sql = String::from(
+            "SELECT id, ts, tool, provider_id, model, key_mask, protocol, stream,
+                    status, latency_ms, input, cached_input, cache_write,
+                    output, reasoning, cost, currency, error
+             FROM requests",
+        );
+        if !conditions.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&conditions.join(" AND "));
+        }
+        sql.push_str(" ORDER BY id DESC LIMIT ?");
+        values.push(Value::Integer(limit));
+
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Failed to prepare list_requests query: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(values.iter()), row_to_request_record)
+            .map_err(|e| format!("Failed to query requests: {e}"))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("Failed to read request row: {e}"))?);
+        }
+        Ok(out)
     }
 
-    /// 清理N天前的日志
-    pub fn cleanup_old_logs(&self, days: u32) -> Result<usize, String> {
-        let cutoff_ts = (Local::now() - chrono::Duration::days(days as i64)).timestamp();
-        let count = self.conn.execute(
-            "DELETE FROM debug_logs WHERE timestamp < ?1",
-            params![cutoff_ts],
-        ).map_err(|e| format!("清理日志失败: {}", e))?;
-        Ok(count)
+    /// Aggregate overview metrics strictly grouped by currency for `today`, `7d`, or `30d`.
+    pub fn get_overview(&self, range: &str) -> Result<Overview, String> {
+        let (canonical_range, since_ts) = range_start_ts(range)?;
+        let conn = self.lock_conn();
+
+        let (total_requests, total_errors, last_request_ts): (u64, u64, Option<i64>) = conn
+            .query_row(
+                "SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN status >= 400 OR error IS NOT NULL THEN 1 ELSE 0 END), 0),
+                    MAX(ts)
+                 FROM requests
+                 WHERE ts >= ?1",
+                params![since_ts],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?.max(0) as u64,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+            .map_err(|e| format!("Failed to aggregate overview summary: {e}"))?;
+
+        let totals_by_currency = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT currency,
+                            COALESCE(SUM(cost), 0.0),
+                            COUNT(*),
+                            COALESCE(SUM(input), 0),
+                            COALESCE(SUM(cached_input), 0),
+                            COALESCE(SUM(cache_write), 0),
+                            COALESCE(SUM(output), 0),
+                            COALESCE(SUM(reasoning), 0)
+                     FROM requests
+                     WHERE ts >= ?1
+                     GROUP BY currency
+                     ORDER BY COALESCE(SUM(cost), 0.0) DESC, currency ASC",
+                )
+                .map_err(|e| format!("Failed to prepare totals_by_currency query: {e}"))?;
+            let rows = stmt
+                .query_map(params![since_ts], |row| {
+                    Ok(CurrencyTotal {
+                        currency: row.get(0)?,
+                        cost: row.get(1)?,
+                        requests: row.get::<_, i64>(2)?.max(0) as u64,
+                        input: row.get::<_, i64>(3)?.max(0) as u64,
+                        cached_input: row.get::<_, i64>(4)?.max(0) as u64,
+                        cache_write: row.get::<_, i64>(5)?.max(0) as u64,
+                        output: row.get::<_, i64>(6)?.max(0) as u64,
+                        reasoning: row.get::<_, i64>(7)?.max(0) as u64,
+                    })
+                })
+                .map_err(|e| format!("Failed to query totals_by_currency: {e}"))?;
+            collect_rows(rows)?
+        };
+
+        let by_tool = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT tool, currency,
+                            COALESCE(SUM(cost), 0.0),
+                            COUNT(*),
+                            COALESCE(SUM(input), 0),
+                            COALESCE(SUM(output), 0)
+                     FROM requests
+                     WHERE ts >= ?1
+                     GROUP BY tool, currency
+                     ORDER BY COALESCE(SUM(cost), 0.0) DESC, COUNT(*) DESC",
+                )
+                .map_err(|e| format!("Failed to prepare by_tool query: {e}"))?;
+            let rows = stmt
+                .query_map(params![since_ts], |row| {
+                    Ok(ToolBreakdown {
+                        tool: row.get(0)?,
+                        currency: row.get(1)?,
+                        cost: row.get(2)?,
+                        requests: row.get::<_, i64>(3)?.max(0) as u64,
+                        input: row.get::<_, i64>(4)?.max(0) as u64,
+                        output: row.get::<_, i64>(5)?.max(0) as u64,
+                    })
+                })
+                .map_err(|e| format!("Failed to query by_tool: {e}"))?;
+            collect_rows(rows)?
+        };
+
+        let by_provider = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT provider_id, currency,
+                            COALESCE(SUM(cost), 0.0),
+                            COUNT(*),
+                            COALESCE(SUM(input), 0),
+                            COALESCE(SUM(output), 0)
+                     FROM requests
+                     WHERE ts >= ?1
+                     GROUP BY provider_id, currency
+                     ORDER BY COALESCE(SUM(cost), 0.0) DESC, COUNT(*) DESC",
+                )
+                .map_err(|e| format!("Failed to prepare by_provider query: {e}"))?;
+            let rows = stmt
+                .query_map(params![since_ts], |row| {
+                    Ok(ProviderBreakdown {
+                        provider_id: row.get(0)?,
+                        currency: row.get(1)?,
+                        cost: row.get(2)?,
+                        requests: row.get::<_, i64>(3)?.max(0) as u64,
+                        input: row.get::<_, i64>(4)?.max(0) as u64,
+                        output: row.get::<_, i64>(5)?.max(0) as u64,
+                    })
+                })
+                .map_err(|e| format!("Failed to query by_provider: {e}"))?;
+            collect_rows(rows)?
+        };
+
+        let by_model = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT model, provider_id, currency,
+                            COALESCE(SUM(cost), 0.0),
+                            COUNT(*),
+                            COALESCE(SUM(input), 0),
+                            COALESCE(SUM(output), 0)
+                     FROM requests
+                     WHERE ts >= ?1
+                     GROUP BY model, provider_id, currency
+                     ORDER BY COALESCE(SUM(cost), 0.0) DESC, COUNT(*) DESC",
+                )
+                .map_err(|e| format!("Failed to prepare by_model query: {e}"))?;
+            let rows = stmt
+                .query_map(params![since_ts], |row| {
+                    Ok(ModelBreakdown {
+                        model: row.get(0)?,
+                        provider_id: row.get(1)?,
+                        currency: row.get(2)?,
+                        cost: row.get(3)?,
+                        requests: row.get::<_, i64>(4)?.max(0) as u64,
+                        input: row.get::<_, i64>(5)?.max(0) as u64,
+                        output: row.get::<_, i64>(6)?.max(0) as u64,
+                    })
+                })
+                .map_err(|e| format!("Failed to query by_model: {e}"))?;
+            collect_rows(rows)?
+        };
+
+        let daily = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT strftime('%Y-%m-%d', ts, 'unixepoch', 'localtime') AS day,
+                            currency,
+                            COALESCE(SUM(cost), 0.0),
+                            COUNT(*),
+                            COALESCE(SUM(input), 0),
+                            COALESCE(SUM(cached_input), 0),
+                            COALESCE(SUM(cache_write), 0),
+                            COALESCE(SUM(output), 0),
+                            COALESCE(SUM(reasoning), 0)
+                     FROM requests
+                     WHERE ts >= ?1
+                     GROUP BY day, currency
+                     ORDER BY day ASC, currency ASC",
+                )
+                .map_err(|e| format!("Failed to prepare daily query: {e}"))?;
+            let rows = stmt
+                .query_map(params![since_ts], |row| {
+                    Ok(DailyBucket {
+                        date: row.get(0)?,
+                        currency: row.get(1)?,
+                        cost: row.get(2)?,
+                        requests: row.get::<_, i64>(3)?.max(0) as u64,
+                        input: row.get::<_, i64>(4)?.max(0) as u64,
+                        cached_input: row.get::<_, i64>(5)?.max(0) as u64,
+                        cache_write: row.get::<_, i64>(6)?.max(0) as u64,
+                        output: row.get::<_, i64>(7)?.max(0) as u64,
+                        reasoning: row.get::<_, i64>(8)?.max(0) as u64,
+                    })
+                })
+                .map_err(|e| format!("Failed to query daily breakdown: {e}"))?;
+            collect_rows(rows)?
+        };
+
+        Ok(Overview {
+            range: canonical_range.to_string(),
+            since_ts,
+            total_requests,
+            total_errors,
+            last_request_ts,
+            totals_by_currency,
+            by_tool,
+            by_provider,
+            by_model,
+            daily,
+        })
     }
 
-    /// 获取日志统计
-    pub fn get_log_stats(&self) -> Result<LogStats, String> {
-        let stats = self.conn.query_row(
-            "SELECT 
-                COUNT(*),
-                SUM(CASE WHEN level = 'ERROR' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN level = 'WARN' THEN 1 ELSE 0 END),
-                SUM(CASE WHEN level = 'INFO' THEN 1 ELSE 0 END)
-             FROM debug_logs",
-            [],
-            |row| Ok(LogStats {
-                total: row.get::<_, i32>(0)? as u32,
-                errors: row.get::<_, i32>(1)? as u32,
-                warnings: row.get::<_, i32>(2)? as u32,
-                info: row.get::<_, i32>(3)? as u32,
-            }),
-        ).map_err(|e| format!("查询统计失败: {}", e))?;
-        
-        Ok(stats)
+    /// Export requests within `range` (`today`, `7d`, `30d`) as RFC 4180 CSV.
+    pub fn export_csv(&self, range: &str) -> Result<String, String> {
+        let (_canonical, since_ts) = range_start_ts(range)?;
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ts, tool, provider_id, model, key_mask, protocol, stream,
+                        status, latency_ms, input, cached_input, cache_write,
+                        output, reasoning, cost, currency, error
+                 FROM requests
+                 WHERE ts >= ?1
+                 ORDER BY ts ASC, id ASC",
+            )
+            .map_err(|e| format!("Failed to prepare export_csv query: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![since_ts], row_to_request_record)
+            .map_err(|e| format!("Failed to query requests for CSV export: {e}"))?;
+
+        let mut csv = String::from(
+            "id,ts,time,tool,provider_id,model,key_mask,protocol,stream,status,latency_ms,input,cached_input,cache_write,output,reasoning,cost,currency,error\n",
+        );
+
+        for row in rows {
+            let r = row.map_err(|e| format!("Failed to read CSV row: {e}"))?;
+            let time_str = DateTime::from_timestamp(r.ts, 0)
+                .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_default();
+            let line = format!(
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                r.id,
+                r.ts,
+                csv_escape(&time_str),
+                csv_escape(&r.tool),
+                csv_escape(&r.provider_id),
+                csv_escape(&r.model),
+                csv_escape(&r.key_mask),
+                csv_escape(&r.protocol),
+                if r.stream { 1 } else { 0 },
+                r.status,
+                r.latency_ms,
+                r.input,
+                r.cached_input,
+                r.cache_write,
+                r.output,
+                r.reasoning,
+                r.cost,
+                csv_escape(&r.currency),
+                csv_escape(r.error.as_deref().unwrap_or("")),
+            );
+            csv.push_str(&line);
+        }
+
+        Ok(csv)
+    }
+
+    /// Insert a balance snapshot and return the stored row with its generated `id`.
+    pub fn insert_balance_snapshot(
+        &self,
+        snap: &NewBalanceSnapshot,
+    ) -> Result<BalanceSnapshot, String> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO balance_snapshots (ts, provider_id, currency, balance, raw_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                snap.ts,
+                snap.provider_id,
+                snap.currency,
+                snap.balance,
+                snap.raw_json,
+            ],
+        )
+        .map_err(|e| format!("Failed to insert balance snapshot: {e}"))?;
+
+        let id = conn.last_insert_rowid();
+        Ok(BalanceSnapshot {
+            id,
+            ts: snap.ts,
+            provider_id: snap.provider_id.clone(),
+            currency: snap.currency.clone(),
+            balance: snap.balance,
+            raw_json: snap.raw_json.clone(),
+        })
+    }
+
+    /// Return the latest balance snapshot for each provider.
+    pub fn get_latest_balances(&self) -> Result<Vec<BalanceSnapshot>, String> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT b.id, b.ts, b.provider_id, b.currency, b.balance, b.raw_json
+                 FROM balance_snapshots b
+                 INNER JOIN (
+                     SELECT provider_id, MAX(id) AS max_id
+                     FROM balance_snapshots
+                     GROUP BY provider_id
+                 ) latest ON b.id = latest.max_id
+                 ORDER BY b.provider_id ASC",
+            )
+            .map_err(|e| format!("Failed to prepare get_latest_balances query: {e}"))?;
+        let rows = stmt
+            .query_map([], row_to_balance_snapshot)
+            .map_err(|e| format!("Failed to query latest balances: {e}"))?;
+        collect_rows(rows)
+    }
+
+    /// Return recent balance history for a single provider (newest first).
+    #[allow(dead_code)]
+    pub fn get_balance_history(
+        &self,
+        provider_id: &str,
+        limit: u32,
+    ) -> Result<Vec<BalanceSnapshot>, String> {
+        let conn = self.lock_conn();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ts, provider_id, currency, balance, raw_json
+                 FROM balance_snapshots
+                 WHERE provider_id = ?1
+                 ORDER BY ts DESC, id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| format!("Failed to prepare get_balance_history query: {e}"))?;
+        let rows = stmt
+            .query_map(params![provider_id, limit.clamp(1, 500) as i64], row_to_balance_snapshot)
+            .map_err(|e| format!("Failed to query balance history: {e}"))?;
+        collect_rows(rows)
     }
 }
 
-/// 获取用户标识（基于机器名或生成随机ID）
-fn get_user_id() -> String {
-    use std::fs;
-    
-    // 尝试读取已保存的用户ID
-    let id_file = dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("token-meter")
-        .join("user_id.txt");
-    
-    if let Ok(id) = fs::read_to_string(&id_file) {
-        return id.trim().to_string();
-    }
-    
-    // 生成新的用户ID
-    let machine = hostname::get()
-        .map(|h| h.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "unknown".to_string());
-    
-    let id = format!("{}-{}", machine, &uuid::Uuid::new_v4().to_string()[..8]);
-    
-    // 保存到文件
-    if let Some(parent) = id_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(&id_file, &id);
-    
-    id
+fn row_to_request_record(row: &Row<'_>) -> rusqlite::Result<RequestRecord> {
+    Ok(RequestRecord {
+        id: row.get(0)?,
+        ts: row.get(1)?,
+        tool: row.get(2)?,
+        provider_id: row.get(3)?,
+        model: row.get(4)?,
+        key_mask: row.get(5)?,
+        protocol: row.get(6)?,
+        stream: row.get::<_, i64>(7)? != 0,
+        status: row.get(8)?,
+        latency_ms: row.get(9)?,
+        input: row.get::<_, i64>(10)?.max(0) as u64,
+        cached_input: row.get::<_, i64>(11)?.max(0) as u64,
+        cache_write: row.get::<_, i64>(12)?.max(0) as u64,
+        output: row.get::<_, i64>(13)?.max(0) as u64,
+        reasoning: row.get::<_, i64>(14)?.max(0) as u64,
+        cost: row.get(15)?,
+        currency: row.get(16)?,
+        error: row.get(17)?,
+    })
 }
 
-/// API Key 掩码处理
-fn mask_api_key(key: &str) -> String {
-    if key.len() <= 10 {
-        return key.to_string();
-    }
-    format!("{}...{}", &key[..6], &key[key.len()-4..])
+fn row_to_balance_snapshot(row: &Row<'_>) -> rusqlite::Result<BalanceSnapshot> {
+    Ok(BalanceSnapshot {
+        id: row.get(0)?,
+        ts: row.get(1)?,
+        provider_id: row.get(2)?,
+        currency: row.get(3)?,
+        balance: row.get(4)?,
+        raw_json: row.get(5)?,
+    })
 }
 
-/// 解析日期为时间戳范围
-fn parse_date_range(date: &str) -> Result<(i64, i64), String> {
-    let naive_date = NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .map_err(|e| format!("日期格式错误: {}", e))?;
-    
-    let start = naive_date.and_hms_opt(0, 0, 0)
-        .ok_or("无效时间")?
+fn collect_rows<T>(
+    rows: rusqlite::MappedRows<'_, impl FnMut(&Row<'_>) -> rusqlite::Result<T>>,
+) -> Result<Vec<T>, String> {
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("Failed to read row: {e}"))?);
+    }
+    Ok(out)
+}
+
+fn range_start_ts(range: &str) -> Result<(&'static str, i64), String> {
+    let (canonical, days_back) = match range {
+        "today" => ("today", 0_i64),
+        "7d" => ("7d", 6_i64),
+        "30d" => ("30d", 29_i64),
+        other => {
+            return Err(format!(
+                "Invalid range '{other}'. Expected 'today', '7d', or '30d'."
+            ))
+        }
+    };
+    let start_date = Local::now().date_naive() - Duration::days(days_back);
+    let ts = start_date
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| "Failed to compute local start of day".to_string())?
         .and_local_timezone(Local)
         .earliest()
-        .ok_or("时区转换失败")?
+        .ok_or_else(|| "Failed to convert start of day to local timezone".to_string())?
         .timestamp();
-    
-    let end_date = naive_date + chrono::Duration::days(1);
-    let end = end_date.and_hms_opt(0, 0, 0)
-        .ok_or("无效时间")?
-        .and_local_timezone(Local)
-        .earliest()
-        .ok_or("时区转换失败")?
-        .timestamp();
-    
-    Ok((start, end))
+    Ok((canonical, ts))
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tokenmeter_test_{}_{}_{}.db",
+            name,
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn sqlite_v2_roundtrip_overview_csv_and_cleanup() {
+        let db = temp_db_path("v2");
+        let storage = Storage::new(db.clone()).expect("open db");
+
+        // Empty overview returns cleanly.
+        let empty = storage.get_overview("today").expect("empty overview");
+        assert_eq!(empty.total_requests, 0);
+        assert!(empty.totals_by_currency.is_empty());
+
+        let now = Local::now().timestamp();
+        let old = (Local::now() - Duration::days(120)).timestamp();
+
+        let r1 = storage
+            .insert_request(&NewRequestRecord {
+                ts: now,
+                tool: "cline".into(),
+                provider_id: "deepseek".into(),
+                model: "deepseek-flash".into(),
+                key_mask: "sk-123…abcd".into(),
+                protocol: "openai_chat".into(),
+                stream: true,
+                status: 200,
+                latency_ms: 420,
+                input: 1000,
+                cached_input: 200,
+                cache_write: 0,
+                output: 300,
+                reasoning: 50,
+                cost: 0.01,
+                currency: "CNY".into(),
+                error: None,
+            })
+            .expect("insert r1");
+        let r2 = storage
+            .insert_request(&NewRequestRecord {
+                ts: now,
+                tool: "aider".into(),
+                provider_id: "openai".into(),
+                model: "gpt-5".into(),
+                key_mask: "sk-999…zzzz".into(),
+                protocol: "openai_chat".into(),
+                stream: false,
+                status: 429,
+                latency_ms: 150,
+                input: 0,
+                cached_input: 0,
+                cache_write: 0,
+                output: 0,
+                reasoning: 0,
+                cost: 0.0,
+                currency: "USD".into(),
+                error: Some("rate limited, retry".into()),
+            })
+            .expect("insert r2");
+        storage
+            .insert_request(&NewRequestRecord {
+                ts: old,
+                tool: "old".into(),
+                provider_id: "deepseek".into(),
+                model: "old-model".into(),
+                key_mask: "sk-old…0000".into(),
+                protocol: "openai_chat".into(),
+                stream: false,
+                status: 200,
+                latency_ms: 10,
+                input: 10,
+                cached_input: 0,
+                cache_write: 0,
+                output: 5,
+                reasoning: 0,
+                cost: 0.001,
+                currency: "CNY".into(),
+                error: None,
+            })
+            .expect("insert old");
+
+        // Overview separates currencies and counts errors.
+        let ov = storage.get_overview("today").expect("overview");
+        assert_eq!(ov.total_requests, 2);
+        assert_eq!(ov.total_errors, 1);
+        assert_eq!(ov.totals_by_currency.len(), 2);
+
+        // Cursor pagination & filtering.
+        let page = storage
+            .list_requests(&ListRequestsParams {
+                limit: Some(10),
+                before: Some(r2.id),
+                provider_id: Some("deepseek".into()),
+                tool: Some("cline".into()),
+            })
+            .expect("list filtered");
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, r1.id);
+
+        // CSV escapes commas.
+        let csv = storage.export_csv("today").expect("export csv");
+        assert!(csv.contains("\"rate limited, retry\""));
+
+        // Balance snapshot roundtrip.
+        storage
+            .insert_balance_snapshot(&NewBalanceSnapshot {
+                ts: now,
+                provider_id: "deepseek".into(),
+                currency: "CNY".into(),
+                balance: 42.5,
+                raw_json: "{\"ok\":true}".into(),
+            })
+            .expect("insert balance");
+        storage
+            .insert_balance_snapshot(&NewBalanceSnapshot {
+                ts: old,
+                provider_id: "old".into(),
+                currency: "CNY".into(),
+                balance: 1.0,
+                raw_json: "{}".into(),
+            })
+            .expect("insert old balance");
+        let latest = storage.get_latest_balances().expect("latest balances");
+        assert_eq!(latest.len(), 2);
+
+        // Retention cleanup removes only expired rows.
+        let deleted = storage.cleanup_older_than_days(90).expect("cleanup");
+        assert_eq!(deleted, 2);
+
+        drop(storage);
+        let _ = std::fs::remove_file(db);
+    }
 }
