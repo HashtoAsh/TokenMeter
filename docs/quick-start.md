@@ -20,7 +20,7 @@ pnpm tauri dev    # starts Vite (http://localhost:1420) + debug Tauri 2 backend
 
 ## 3. Build & Package (Tauri 2)
 
-> **Important:** Tauri 2 **does NOT require `--features custom-protocol`**. The old Tauri 1 feature flag was removed; `pnpm tauri build` embeds `dist/` automatically.
+> **Important:** `pnpm tauri build` enables `tauri/custom-protocol` automatically and embeds `dist/`. If you run `cargo build --release` **directly** (skipping `tauri build`) to produce a portable executable, you **must** pass `--features tauri/custom-protocol` — otherwise the app tries to load `http://localhost:1420` at runtime.
 
 ```bash
 # Frontend type-check & production build
@@ -30,9 +30,9 @@ pnpm build
 # Package NSIS installer (Tauri 2 — no --features custom-protocol)
 pnpm tauri build
 
-# Build backend binary directly
+# Build debug backend binary or standalone release portable binary (embeds dist/)
 cargo build --manifest-path src-tauri/Cargo.toml
-cargo build --release --manifest-path src-tauri/Cargo.toml
+cargo build --release --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml
 ```
 
 | Artifact | Path |
@@ -110,7 +110,7 @@ It prints `READY {"port":17321}` once listening and exits gracefully when stdin 
 ## 8. FAQ
 
 **Q1: Do I still need `--features custom-protocol`?**
-No. That was a Tauri 1.x flag; Tauri 2 removes it and embeds `dist/` automatically during `tauri build`.
+Not when using `pnpm tauri build` (it enables `tauri/custom-protocol` automatically and embeds `dist/`). However, if you invoke `cargo build --release` directly to build a standalone portable binary, pass `--features tauri/custom-protocol` — otherwise it tries to load `http://localhost:1420`.
 
 **Q2: Port 17321 is already in use?**
 Open **设置 → 通用**, change the proxy port, save, and restart the proxy (or inspect `proxyStatus.error` in the status badge).

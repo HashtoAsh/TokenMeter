@@ -99,7 +99,7 @@ Built-in provider presets and reference pricing live in `src-tauri/crates/tm-cor
 
 Requirements: Windows 10/11 + WebView2 Runtime + Rust (stable, MSVC) + Node.js ≥ 22.2 + pnpm.
 
-> **Important (Tauri 2):** Tauri 2 **does NOT require `--features custom-protocol`** (the old Tauri 1 feature flag was removed). `tauri build` embeds `dist/` automatically.
+> **Important (Tauri 2):** `pnpm tauri build` enables `tauri/custom-protocol` automatically and embeds `dist/`. If you run `cargo build --release` **directly** (skipping the Tauri CLI) to produce a portable executable, you **must** pass `--features tauri/custom-protocol` — otherwise the app tries to load `http://localhost:1420` at runtime.
 
 ```bash
 # Install dependencies
@@ -115,9 +115,9 @@ pnpm build
 # Package NSIS installer (no --features custom-protocol needed)
 pnpm tauri build
 
-# Build debug/release backend binary
+# Build debug backend binary (loads devUrl :1420) or standalone release portable binary (embeds dist/)
 cargo build --manifest-path src-tauri/Cargo.toml
-cargo build --release --manifest-path src-tauri/Cargo.toml
+cargo build --release --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml
 ```
 
 ### Verification & Tests
@@ -189,7 +189,7 @@ Complete rewrite from the polling-probe v0.1.0 to a **local AI usage gateway + o
 - **Added pure-logic `tm-core` crate**: incremental SSE parser, 4-protocol usage normalization (`openai_chat`, `openai_responses`, `anthropic_messages`, `gemini`), per-1M-token glob pricing with cache-hit/cache-write rates, 16 built-in provider presets & reference pricing JSONs.
 - **Removed legacy insecure components**: deleted `poller.rs`, `responsePath`, chat-probe connection tests, and XOR `crypto.rs`.
 - **Official balance adapters + Windows Credential Manager**: read-only balance queries for DeepSeek, Kimi, SiliconFlow, and OpenRouter using `keyring` v3 (`windows-native`).
-- **Upgraded to Tauri 2**: migrated tray, `tauri-plugin-single-instance`, `tauri-plugin-autostart`, minimal `capabilities/default.json`, removed `--features custom-protocol`, switched drag settlement from 400ms polling to `onMoved` + debounce.
+- **Upgraded to Tauri 2**: migrated tray, `tauri-plugin-single-instance`, `tauri-plugin-autostart`, minimal `capabilities/default.json`, `tauri build` enables `tauri/custom-protocol` automatically (standalone `cargo build --release` still passes `--features tauri/custom-protocol`), switched drag settlement from 400ms polling to `onMoved` + debounce.
 - **Redesigned UI & storage v2**: Obsidian glass design tokens, real status indicators, vertical spend on the 22×130 edge bar, currency-safe aggregations, 4-tab detail panel (Overview, Requests with live updates & CSV export, Connect with copyable URLs/snippets, Settings with in-panel provider editor), custom SVG stacked bar chart, SQLite v2 (`requests` + `balance_snapshots`) in OS app dirs.
 - **Added Windows CI workflow** (`.github/workflows/ci.yml`), `tools/mock-upstream.mjs`, and `tools/test-proxy-e2e.mjs`.
 
@@ -276,7 +276,7 @@ curl http://127.0.0.1:17321/script/deepseek/v1/chat/completions \
 
 环境要求：Windows 10/11 + WebView2 Runtime + Rust（stable，MSVC）+ Node.js ≥ 22.2 + pnpm。
 
-> **注意（Tauri 2）**：Tauri 2 **不再需要 `--features custom-protocol`**（旧版 Tauri 1 特性标志已移除），`pnpm tauri build` 会自动内嵌前端 `dist/`。
+> **注意（Tauri 2）**：`pnpm tauri build` 会自动启用 `tauri/custom-protocol` 并内嵌前端 `dist/`；但如果**跳过 Tauri CLI 直接使用 `cargo build --release`** 编译免安装版，仍必须加上 `--features tauri/custom-protocol`，否则运行时会尝试加载 `http://localhost:1420` 并报错“无法访问此页面”。
 
 ```bash
 pnpm install --frozen-lockfile
@@ -286,7 +286,8 @@ pnpm tauri build                                                    # 打包 NSI
 node tools/test-window-geometry.cjs                                 # 窗口几何回归测试（22 项断言）
 cargo test --manifest-path src-tauri/crates/tm-core/Cargo.toml      # tm-core 单元测试
 cargo test --manifest-path src-tauri/Cargo.toml                     # 后端单元测试
-cargo build --manifest-path src-tauri/Cargo.toml                    # 编译后端
+cargo build --manifest-path src-tauri/Cargo.toml                    # 编译调试后端
+cargo build --release --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml  # 单独编译免安装版（内嵌 dist）
 node tools/test-proxy-e2e.mjs                                       # 代理端到端测试
 ```
 
