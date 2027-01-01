@@ -1,4 +1,4 @@
-# TokenMeter — Tech Stack (v0.2.0)
+# TokenMeter — Tech Stack (v1.0.0)
 
 ## 1. Overview
 
@@ -6,7 +6,7 @@
 |---|---|---|
 | Desktop framework | Tauri 2 (Rust) | `tauri` 2 / `tauri-build` 2 |
 | Local HTTP proxy | Axum + Reqwest | `axum` 0.7 / `reqwest` 0.12 (`stream`, `json`, `rustls-tls`) |
-| Core parsing engine | `tm-core` (workspace crate) | `0.2.0` (`serde`, `serde_json` only) |
+| Core parsing engine | `tm-core` (workspace crate) | `1.0.0` (`serde`, `serde_json` only) |
 | Secret storage | Windows Credential Manager | `keyring` 3 (`windows-native`) |
 | Storage | SQLite (`rusqlite`, bundled) | `0.31` (WAL mode) |
 | Frontend | React + TypeScript | `react` ^18.2.0 / `typescript` ^5.2.0 |
@@ -31,7 +31,7 @@ Scripts: `dev` (`vite`), `build` (`tsc && vite build`), `preview` (`vite preview
 
 ## 3. Rust Dependencies
 
-### Main crate (`src-tauri/Cargo.toml`, `v0.2.0`)
+### Main crate (`src-tauri/Cargo.toml`, `v1.0.0`)
 
 | Crate | Version / Features | Purpose |
 |---|---|---|
@@ -51,7 +51,7 @@ Scripts: `dev` (`vite`), `build` (`tsc && vite build`), `preview` (`vite preview
 | `uuid` | `1` (`v4`) | Isolated temp DB/test identifiers |
 | `log` / `env_logger` | `0.4` / `0.10` | Structured runtime logging (defaults to `info`) |
 
-### Pure-logic crate (`src-tauri/crates/tm-core/Cargo.toml`, `v0.2.0`)
+### Pure-logic crate (`src-tauri/crates/tm-core/Cargo.toml`, `v1.0.0`)
 
 Only `serde = "1.0"` (`derive`) and `serde_json = "1.0"`. Zero network, filesystem, or OS dependencies.
 
@@ -61,7 +61,7 @@ Only `serde = "1.0"` (`derive`) and `serde_json = "1.0"`. Zero network, filesyst
 
 | Setting | Value |
 |---|---|
-| `productName` / `version` / `identifier` | `TokenMeter` / `0.2.0` / `com.tokenmeter.app` |
+| `productName` / `version` / `identifier` | `TokenMeter` / `1.0.0` / `com.tokenmeter.app` |
 | Main window | `label: "main"`, `22 × 130`, `resizable: false`, `transparent: true`, `decorations: false`, `alwaysOnTop: true`, `skipTaskbar: true` |
 | CSP | `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'` |
 | Build | `beforeDevCommand: pnpm dev`, `beforeBuildCommand: pnpm build`, `devUrl: http://localhost:1420`, `frontendDist: ../dist` |

@@ -135,7 +135,7 @@ node tools/test-proxy-e2e.mjs
 ```
 
 Build outputs:
-- Installer: `src-tauri\target\release\bundle\nsis\TokenMeter_0.2.0_x64-setup.exe`
+- Installer: `src-tauri\target\release\bundle\nsis\TokenMeter_1.0.0_x64-setup.exe`
 - Portable binary: `src-tauri\target\release\TokenMeter.exe`
 
 ## Project Layout
@@ -181,7 +181,7 @@ TokenMeter/
 
 ## Changelog
 
-### v0.2.0
+### v1.0.0
 
 Complete rewrite from the polling-probe v0.1.0 to a **local AI usage gateway + official balance dashboard**:
 
@@ -291,10 +291,10 @@ node tools/test-proxy-e2e.mjs                                       # 代理端�
 ```
 
 产物路径：
-- 安装包：`src-tauri\target\release\bundle\nsis\TokenMeter_0.2.0_x64-setup.exe`
+- 安装包：`src-tauri\target\release\bundle\nsis\TokenMeter_1.0.0_x64-setup.exe`
 - 便携版：`src-tauri\target\release\TokenMeter.exe`
 
-## v0.2.0 更新摘要
+## v1.0.0 更新摘要
 
 从 v0.1.0“定时轮询探测”全面重构为“**本地 AI 用量网关 + 官方余额看板**”：
 

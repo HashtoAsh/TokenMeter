@@ -1,4 +1,4 @@
-# TokenMeter — Quick Start (Windows, v0.2.0)
+# TokenMeter — Quick Start (Windows, v1.0.0)
 
 ## 1. Requirements
 
@@ -37,7 +37,7 @@ cargo build --release --manifest-path src-tauri/Cargo.toml
 
 | Artifact | Path |
 |---|---|
-| NSIS installer | `src-tauri\target\release\bundle\nsis\TokenMeter_0.2.0_x64-setup.exe` |
+| NSIS installer | `src-tauri\target\release\bundle\nsis\TokenMeter_1.0.0_x64-setup.exe` |
 | Portable executable | `src-tauri\target\release\TokenMeter.exe` |
 
 On restricted networks where Cargo cannot reach crates.io directly, run `powershell -ExecutionPolicy Bypass -File tools\build.ps1`, which tries normal `cargo fetch` first and falls back to the local `tools/registry-proxy.mjs` mirror proxy if needed.

@@ -2,7 +2,7 @@
 
 > **English** · [中文](#文档说明)
 
-TokenMeter v0.2.0 is a **local AI usage gateway + official balance dashboard** packaged as a transparent, edge-docked Windows desktop overlay (Tauri 2 + Rust + React). For an overview of the project, see the repository root [README.md](../README.md).
+TokenMeter v1.0.0 is a **local AI usage gateway + official balance dashboard** packaged as a transparent, edge-docked Windows desktop overlay (Tauri 2 + Rust + React). For an overview of the project, see the repository root [README.md](../README.md).
 
 ## Documents
 
@@ -30,7 +30,7 @@ TokenMeter v0.2.0 is a **local AI usage gateway + official balance dashboard** p
 
 # 文档说明
 
-TokenMeter v0.2.0 是一个以透明贴边 Windows 桌面悬浮窗形态运行的 **本地 AI 用量网关 + 官方余额看板**（Tauri 2 + Rust + React）。项目概览见仓库根目录 [README.md](../README.md)。
+TokenMeter v1.0.0 是一个以透明贴边 Windows 桌面悬浮窗形态运行的 **本地 AI 用量网关 + 官方余额看板**（Tauri 2 + Rust + React）。项目概览见仓库根目录 [README.md](../README.md)。
 
 ## 文档列表
 

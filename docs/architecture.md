@@ -1,4 +1,4 @@
-# TokenMeter — Architecture (v0.2.0)
+# TokenMeter — Architecture (v1.0.0)
 
 ## 1. Scope and Design Goals
 

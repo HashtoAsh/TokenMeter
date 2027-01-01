@@ -1,4 +1,4 @@
-# TokenMeter — Interfaces and Protocols (v0.2.0)
+# TokenMeter — Interfaces and Protocols (v1.0.0)
 
 TokenMeter exposes three interfaces:
 1. **Local HTTP usage proxy** (`127.0.0.1:{port}`) called by your AI tools and SDKs.
