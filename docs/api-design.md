@@ -1,143 +1,187 @@
-# TokenMeter — Interfaces and Protocols
+# TokenMeter — Interfaces and Protocols (v0.2.0)
 
-TokenMeter has no separate server and does not intercept other programs' requests. This document covers two kinds of
-interface: ① the HTTP calls the app makes to LLM APIs; ② the Tauri IPC between the frontend (WebView) and the Rust
-main process.
+TokenMeter exposes three interfaces:
+1. **Local HTTP usage proxy** (`127.0.0.1:{port}`) called by your AI tools and SDKs.
+2. **Outbound balance HTTP calls** to official provider read-only endpoints.
+3. **Tauri 2 IPC** (18 commands + 3 events) between the React frontend and Rust backend.
 
-## 1. HTTP calls to LLM APIs
+---
 
-| Item | Description |
+## 1. Local HTTP Proxy Contract
+
+| Item | Specification |
 |---|---|
-| Endpoint | `ModelConfig.apiEndpoint`, i.e. the **full** `…/chat/completions` URL |
-| Method / body | `POST`, with a minimal request body to save tokens (see below) |
-| Auth | sends both `api-key: <key>` and `Authorization: Bearer <key>`, for compatibility with various gateways |
-| Timeout | 30s (a single globally reused `reqwest::Client`); anything other than 2xx counts as a failure |
-| Request headers | `Content-Type: application/json` |
+| Bind address | `127.0.0.1:{port}` exclusively (default `17321`, configurable via `proxy.port`) |
+| Route patterns | `ANY /{tool}/{provider}` and `ANY /{tool}/{provider}/*rest` |
+| Upstream mapping | `{provider.baseUrl}/{rest}?{query}` (query string preserved verbatim) |
+| Max request body | `64 MiB` |
+| Request headers stripped | `host`, `accept-encoding`, RFC 7230 hop-by-hop headers (plus any listed in `Connection`), and `content-length` only when the body is rewritten |
+| Response headers stripped | RFC 7230 hop-by-hop headers (plus any listed in `Connection`) |
+| Auth headers forwarded | `Authorization`, `x-api-key`, `x-goog-api-key`, `anthropic-version`, and all other non-hop-by-hop headers verbatim |
+| Key fingerprint (`key_mask`) | `first3…last4` (e.g. `sk-…abcd`) from `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, or `?key=`; omitted (`""`) if length ≤ 7 |
+| Stream usage injection | When `protocol == "openai_chat"`, `stream == true`, and `provider.injectStreamUsage == true`, injects `stream_options.include_usage = true` into the JSON body (preserves existing `stream_options` fields) |
+| Streaming behavior | Zero full-response buffering: SSE chunks are forwarded as received and fed incrementally to `tm-core` |
+| Error responses | Upstream non-2xx status codes and bodies pass through verbatim. Unknown provider returns `404` (`provider_not_found`); upstream connect/read errors return `502` (`proxy_upstream_error` / `proxy_upstream_read_error`) |
 
-    // scheduled poll (poller.rs)
-    { "model": "<ModelConfig.provider>", "messages": [{ "role": "user", "content": "count tokens" }], "max_tokens": 10 }
-    // test connection (same function, different wording and max_tokens)
-    { "model": "<ModelConfig.provider>", "messages": [{ "role": "user", "content": "hi" }], "max_tokens": 5 }
+### Supported Wire Protocols
 
-**Response parsing and cost**
+| Protocol | Non-streaming JSON | Streaming SSE | Normalization Notes |
+|---|---|---|---|
+| `openai_chat` | `usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens`, DeepSeek `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` | Final chunk usage (requires `stream_options.include_usage: true` on most APIs) | `input` includes `cached_input`; `output` includes `reasoning` |
+| `openai_responses` | `usage.input_tokens`, `output_tokens`, `input_tokens_details.cached_tokens` | `response.completed` event | Same unified `Usage` contract |
+| `anthropic_messages` | `usage.input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens` | Merges `message_start.message.usage` + `message_delta.usage` | Normalized so `input = input_tokens + cache_read_input_tokens + cache_creation_input_tokens` |
+| `gemini` | `usageMetadata.promptTokenCount`, `candidatesTokenCount`, `cachedContentTokenCount`, `thoughtsTokenCount` | Incremental `usageMetadata` across chunks; model extracted from URL path `models/{model}:...` if absent in body | Normalized so `output = candidatesTokenCount + thoughtsTokenCount` |
 
-- Values are read through the `responsePath` dot paths (array indexes are supported, e.g. `choices[0].usage.total_tokens`);
-  the defaults are already the OpenAI-compatible format:
+---
 
-      "responsePath": {
-        "inputTokens":  "usage.prompt_tokens",
-        "outputTokens": "usage.completion_tokens",
-        "totalTokens":  "usage.total_tokens"   // falls back to input + output when missing
-      }
+## 2. Official Read-Only Balance Adapters
 
-- Cost = input tokens ÷ 1000 × `inputPrice` + output tokens ÷ 1000 × `outputPrice` (prices are per 1K tokens; `currency` is a display unit only);
-- If usage cannot be parsed, the request records 0 and polling continues; when all three values are 0 a warning is written to the log
-  (a hint that the response path may be misconfigured).
+All balance requests send `GET` with `Authorization: Bearer <key>` and `Accept: application/json` (10s connect timeout, 15s request timeout, `User-Agent: TokenMeter/0.2`). API keys are fetched from Windows Credential Manager (`service = "TokenMeter"`, `account = "balance:{provider_id}"`).
 
-## 2. Tauri commands (IPC)
+| Adapter ID | Endpoint | Extracted Field(s) | Currency |
+|---|---|---|---|
+| `deepseek` | `https://api.deepseek.com/user/balance` | `balance_infos[].total_balance` (prefers `CNY` entry) | `CNY` / `USD` |
+| `kimi` | `https://api.moonshot.cn/v1/users/me/balance` | `data.available_balance` | `CNY` |
+| `siliconflow` | `https://api.siliconflow.cn/v1/user/info` | `data.totalBalance` (fallback `data.balance`) | `CNY` |
+| `openrouter` | `https://openrouter.ai/api/v1/credits` | `data.total_credits - data.total_usage` | `USD` |
 
-All of them are registered in `invoke_handler` in `main.rs` and implemented in `commands.rs`; arguments and return
-values are camelCase, and state is reached through `State<Arc<Mutex<AppState>>>`.
+Any other provider/adapter returns `"该厂商未提供余额接口"`. Error text is scrubbed to replace any echoed key with `[REDACTED]`.
 
-**Model management**
+---
+
+## 3. Tauri 2 Commands (IPC)
+
+All 18 commands are registered in `src-tauri/src/main.rs` and implemented in `src-tauri/src/commands.rs`. Command names are `snake_case`; JSON fields are `camelCase` (except pricing rule fields `input_cache_hit` and `cache_write`, which serialize in `snake_case` matching `tm-core`). Failures return `Err(String)`.
+
+### Analytics & Requests
 
 | Command | Arguments | Returns | Description |
 |---|---|---|---|
-| `get_models` | — | `ModelConfig[]` | the model list held in memory |
-| `add_model` | `model` | `ModelConfig[]` | appends and writes to disk; a duplicate ID reports "model ID already exists" |
-| `update_model` | `model` | `ModelConfig[]` | overwrites by `id` and writes to disk; errors if it does not exist |
-| `delete_model` | `id` | `ModelConfig[]` | removes the model and writes to disk |
-| `test_connection` | `config` | `string` | sends one minimal request with the **unsaved** configuration and returns "connection succeeded" or an error description |
+| `get_overview` | `range: "today" \| "7d" \| "30d"` | `Overview` | Totals strictly grouped by currency (`totalsByCurrency`), `byTool`, `byProvider`, `byModel`, `daily`, `totalRequests`, `totalErrors`, `lastRequestTs` |
+| `list_requests` | `params?: { limit?, before?, providerId?, tool? }` | `RequestRecord[]` | Newest-first cursor pagination (`id < before`); `limit` defaults to 50 and is clamped to `1..=500` |
+| `export_csv` | `range: "today" \| "7d" \| "30d"` | `string` | Returns RFC 4180 CSV content for requests in the given range |
 
-**Today's stats and polling**
+### Configuration & Providers
 
 | Command | Arguments | Returns | Description |
 |---|---|---|---|
-| `get_daily_stats` | `modelId` | `DailyStats` | today's aggregate for that model |
-| `get_all_daily_stats` | — | `Record<modelId, DailyStats>` | today's aggregate for every model |
-| `trigger_poll` | — | — | **manual poll**: sends a real request per model, stores successful ones and emits `usage-updated` |
+| `get_config` | — | `AppConfig` | Returns current in-memory v2 configuration |
+| `save_config` | `config: AppConfig` | `AppConfig` | Validates providers, normalizes defaults, writes `config.json`, updates in-memory state |
+| `list_provider_presets` | — | `ProviderPreset[]` | Returns the 16 built-in presets embedded from `tm-core/data/providers.json` |
+| `upsert_provider` | `provider: ProviderConfig` | `AppConfig` | Validates and inserts/replaces a provider by `id`, persists `config.json` |
+| `delete_provider` | `id: string` | `AppConfig` | Removes a provider by `id`, persists `config.json` |
 
-> `DailyStats = { inputTokens, outputTokens, totalTokens, requestCount, totalCost }`; the only statistical window is
-> "today" (since midnight in the local timezone).
-
-**History and export**
-
-| Command | Arguments | Returns | Description |
-|---|---|---|---|
-| `query_usage_detail` | `params: { dimension, filter?, date }` | `DailyDetail` | `dimension` = `api` / `model` / `total`; `date` is `YYYY-MM-DD` |
-| `get_daily_costs` | `dimension, filter?, days` | `DailyCost[]` | cost trend over the last N days (history chart) |
-| `get_api_key_list` | — | `{ apiKeyMask, provider }[]` | feeds the "by key" filter |
-| `get_daily_records` | `dimension, filter?, date, showIgnored` | `RecordItem[]` | request records for a given day |
-| `ignore_record` / `unignore_record` | `recordId` | — | mark or unmark a record so it is excluded from the statistics |
-| `get_cleanup_stats` | — | `CleanupStats` | counts of data older than the retention period (3 months by default) |
-| `export_month_csv` | `year, month` | `string` | exports that month to CSV and returns the file path |
-| `cleanup_old_data` | — | `number` | deletes records older than the retention period and returns the number deleted |
-
-**Logs and autostart**
+### Local Proxy
 
 | Command | Arguments | Returns | Description |
 |---|---|---|---|
-| `get_recent_logs` | `limit` | `DebugLog[]` | most recent logs |
-| `get_logs_by_level` | `level, limit` | `DebugLog[]` | filters by level |
-| `get_log_stats` | — | `LogStats` | entry counts per level |
-| `is_autostart_enabled` | — | `bool` | whether the registry value exists |
-| `enable_autostart` / `disable_autostart` | — | — | write / delete `HKCU\…\CurrentVersion\Run\TokenMeter` |
+| `get_proxy_status` | — | `ProxyStatus` | `{ running: boolean, port: number, error?: string }` |
+| `restart_proxy` | — | `ProxyStatus` | Stops any active listener, restarts based on current `config.proxy`, emits `proxy-status` |
 
-## 3. Events
+### Balances & Credentials
 
-| Event | Emitted by | payload | Frontend behaviour |
+| Command | Arguments | Returns | Description |
 |---|---|---|---|
-| `usage-updated` | `poller.rs` after each successful poll; when `trigger_poll` finishes | — | refresh today's stats |
-| `poll-status` | `poller.rs` / `commands.rs` (on **state changes**) | `{ id, name, ok, error? }` | update `pollStatus`; the overview and details show the failure reason |
-| `models-changed` | after the add/edit child window saves | — | the main window re-fetches models + stats |
-| `add-model-window-closed` | before the child window closes (save / cancel / Esc / unload fallback) | — | the main window releases its "stay expanded" lock |
+| `set_balance_key` | `providerId: string, key: string` | `void` | Stores key in Windows Credential Manager (`balance:{providerId}`); never written to disk |
+| `clear_balance_key` | `providerId: string` | `void` | Deletes key from Windows Credential Manager (idempotent if absent) |
+| `get_balances` | — | `BalanceSnapshot[]` | Returns latest stored snapshot per provider from `balance_snapshots` |
+| `refresh_balances` | — | `BalanceSnapshot[]` | Immediately queries all configured providers with supported adapters and stored keys; emits `balances-updated` |
 
-## 4. Configuration file (`config.json` / `config.example.json`)
+### Pricing Overrides
 
-Path: the **working directory if it contains one, otherwise the directory of the exe** (resolved once at startup and
-then shared by every read and write). UTF-8 JSON, camelCase fields:
+| Command | Arguments | Returns | Description |
+|---|---|---|---|
+| `get_pricing` | — | `PricingTable` | Loads `pricing_overrides.json` if present, otherwise returns embedded `tm-core/data/pricing.json` |
+| `save_pricing` | `pricing: PricingTable` | `PricingTable` | Writes `pricing_overrides.json`; proxy hot-reloads on mtime change |
 
+### Autostart (`tauri-plugin-autostart`)
+
+| Command | Arguments | Returns | Description |
+|---|---|---|---|
+| `get_autostart` | — | `boolean` | Checks whether launch at startup is enabled |
+| `set_autostart` | `enabled: boolean` | `boolean` | Enables/disables launch at startup and returns updated status |
+
+---
+
+## 4. Events
+
+| Event Name | Payload Type | Emitted When | Frontend Action |
+|---|---|---|---|
+| `request-recorded` | `RequestRecord` | After the proxy inserts a completed/failed request into SQLite | Prepends record to live feed (if matching filters) and refreshes overview |
+| `balances-updated` | `BalanceSnapshot[]` | After scheduled or manual balance refresh completes | Updates `balances` state |
+| `proxy-status` | `ProxyStatus` | On startup and after `restart_proxy` | Updates live proxy status indicator |
+
+---
+
+## 5. Configuration Schema (`config.json` v2)
+
+Stored at `<app_config_dir>/config.json` (UTF-8 JSON, `camelCase`):
+
+```json
+{
+  "version": 2,
+  "proxy": {
+    "port": 17321,
+    "enabled": true
+  },
+  "providers": [
     {
-      "models": [
-        {
-          "id": "model-example",                 // generated by the frontend: model-<timestamp>-<random string>
-          "name": "Example model",
-          "provider": "deepseek-chat",           // the model field of the request body
-          "apiEndpoint": "https://api.deepseek.com/v1/chat/completions",
-          "apiKey": "put your API key here",
-          "inputPrice": 0.001,                   // per 1K input tokens
-          "outputPrice": 0.002,                  // per 1K output tokens
-          "currency": "CNY",
-          "responsePath": {
-            "inputTokens": "usage.prompt_tokens",
-            "outputTokens": "usage.completion_tokens",
-            "totalTokens": "usage.total_tokens"
-          }
-        }
-      ],
-      "pollingInterval": 600000                  // milliseconds, 10 minutes by default
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "baseUrl": "https://api.deepseek.com",
+      "protocol": "openai_chat",
+      "currency": "CNY",
+      "injectStreamUsage": true,
+      "balanceAdapter": "deepseek"
     }
+  ],
+  "budget": {
+    "daily": 10.0,
+    "currency": "CNY"
+  },
+  "retentionDays": 90,
+  "balanceRefreshMinutes": 15
+}
+```
 
-Built-in templates (`MODEL_TEMPLATES` in `src/types.ts`): DeepSeek `deepseek-chat` (CNY 0.001/0.002),
-MiMo `mimo-v2.5-pro` (endpoint `token-plan-cn.xiaomimimo.com`, price 0 — billed as a subscription, so only tokens are
-counted), ChatGPT `gpt-4o` (USD 0.005/0.015).
+- `providers[].protocol`: must be one of `"openai_chat"`, `"openai_responses"`, `"anthropic_messages"`, `"gemini"`.
+- `budget.daily`: optional daily budget threshold for the edge bar and status warnings.
+- Corrupt `config.json` is backed up to `config.json.bak.<YYYYMMDDHHMMSS>` and reset to defaults.
+- **No API keys are ever stored in `config.json`.**
 
-## 5. Storage and statistical scope
+---
 
-- The SQLite file lives next to the configuration: `usage_data.db`
-  - `usage_records`: id, model_id, provider, api_key_mask, timestamp, input/output/total_tokens, cost, ignored
-  - `debug_logs`: id, timestamp, level, module, message, detail, user_id
-- "Today" means the local-timezone day (`chrono::Local`); all statistics exclude rows with `ignored = 1`
-  (amounts are estimates, displayed in the model's currency);
-- The default retention period is 3 months; on startup, if older data is found, a dialog asks whether to export a CSV
-  or clean up.
+## 6. Pricing Schema (`pricing_overrides.json` / `pricing.json`)
 
-## 6. Conventions and error handling
+Rates are **per 1,000,000 tokens**:
 
-- A failed command returns `Result::Err(String)`, and the frontend displays the text directly after catching it
-  (for example in the "test connection" result area of the form);
-- A failure for one model does not affect the other models or the next round; the transition from failure back to
-  success is reported to the UI through `poll-status`;
-- Command names are snake_case (the Tauri default), event names are kebab-case.
+```json
+{
+  "updatedAt": "2027-01-01",
+  "rules": [
+    {
+      "provider": "deepseek",
+      "pattern": "deepseek-chat*",
+      "currency": "CNY",
+      "input": 2.0,
+      "input_cache_hit": 0.5,
+      "cache_write": null,
+      "output": 8.0,
+      "sourceUrl": "https://api-docs.deepseek.com/",
+      "updatedAt": "2027-01-01",
+      "note": "Example rule"
+    }
+  ]
+}
+```
 
-Window and drag details are in [architecture.md](architecture.md); build and troubleshooting are in [quick-start.md](quick-start.md).
+Cost formula (`tm-core::pricing::PricingRule::calculate_cost`):
+
+```text
+cost = (regular_input * input
+      + cached_input  * (input_cache_hit ?? input)
+      + cache_write   * (cache_write     ?? input)
+      + output        * output) / 1_000_000
+```
+
+Where `regular_input = input_total - cached_input - cache_write` and `output` already includes `reasoning`.

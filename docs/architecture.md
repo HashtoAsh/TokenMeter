@@ -1,156 +1,164 @@
-# TokenMeter — Architecture
+# TokenMeter — Architecture (v0.2.0)
 
-## 1. Scope and boundaries
+## 1. Scope and Design Goals
 
-A Windows desktop floating-window application: every `pollingInterval` (10 minutes by default) it sends one minimal
-`chat/completions` request to each configured model, reads the response `usage` to record one usage and cost entry, and
-stays docked to the screen edge displaying today's stats.
+TokenMeter is a lightweight **local AI usage gateway + official balance dashboard** for Windows:
 
-**Explicitly not done**: it does not intercept or proxy requests from other programs; no budget alerts or notification
-toggles; no weekly/monthly statistics (only "today" and "history for a given day");
-no global hotkeys, i18n, or cloud sync. Window permissions are minimized: `allowlist` declares only the capabilities
-actually used, and `security.csp` is non-empty.
+- Runs a loopback-only HTTP proxy (`127.0.0.1:{port}`, default `17321`) that forwards tool requests straight to upstream LLM APIs and records exact token usage, cache hits, reasoning tokens, latency, and cost in real time.
+- Queries official read-only balance APIs for supported providers on a configurable interval (default 15 minutes), storing balance API keys exclusively in Windows Credential Manager.
+- Renders a transparent, borderless, always-on-top, edge-docked desktop overlay with three states (`docked` → `hovering` → `expanded`).
 
-## 2. Data flow
+**Explicitly excluded / out of scope:**
+- Zero extra polling/probe chat requests (the legacy v0.1 `poller.rs`, `responsePath`, and XOR `crypto.rs` were removed).
+- Tool API keys are **never stored** on disk or in SQLite (only `first3…last4` masks are recorded).
+- **Cursor** and **Windsurf** are unsupported because their custom base URLs are routed through vendor cloud servers and cannot reach `127.0.0.1`.
+- No embedded browser scraping or cookie harvesting for providers without official balance APIs.
 
-    ┌────────────────── Frontend (React 18 + WebView2) ──────────────────┐
-    │  FloatingBar(docked) ──hover──▶ QuickInfo(hovering) ──click──▶ DetailPanel(expanded)
-    │  Window geometry: lib/windowGeometry.ts (pure functions) + lib/windowTauri.ts (apply/animate)
-    │  Separate child window: ModelManager (?add=1 / ?edit=<id>, managed by lib/addModelWindow.ts)
-    └────────────▲───────────────────────────────┬───────────────────────┘
-                 │ invoke(Tauri commands)        │ listen(events)
-                 │                               ▼
-                 │              usage-updated / models-changed / poll-status / add-model-window-closed
-    ┌────────────┴──────────────── Rust main process (Tauri 1.5) ────────┐
-    │  commands.rs  model CRUD, today's stats, history query, CSV export, logs, autostart
-    │  poller.rs    reqwest(rustls) ──POST <apiEndpoint>──▶ LLM API
-    │  storage.rs   SQLite: usage_records (usage) + debug_logs (debug log)
-    │  main.rs      single-instance guard, tray, startup polling, command registration
-    └────────────────────────────────────────────────────────────────────┘
+## 2. System Data Flow
 
-## 3. Directory structure
+```text
+  AI tools (Cline / Roo / Continue / OpenCode / Aider / Cherry Studio / SDK scripts / ...)
+        │
+        │  HTTP: http://127.0.0.1:17321/{tool}/{provider}/<rest>?<query>
+        ▼
+┌────────────────────── Rust backend (Tauri 2 + Tokio) ────────────────────────┐
+│                                                                              │
+│  proxy/ (axum 0.7 + reqwest 0.12)                                            │
+│    ├─ headers.rs  strip host/accept-encoding/hop-by-hop, mask key,           │
+│    │              inject stream_options.include_usage for openai_chat        │
+│    ├─ handler.rs  stream SSE chunks straight through (zero full buffering),  │
+│    │              feed chunks into tm-core UsageAccumulator, compute cost    │
+│    └─ server.rs   ProxyManager + graceful shutdown on 127.0.0.1:{port}       │
+│                                                                              │
+│  tm-core (pure-logic crate: serde + serde_json)                              │
+│    ├─ sse.rs      incremental SSE parser (cross-chunk line reassembly)       │
+│    ├─ usage.rs    4-protocol parser & double-counting normalization          │
+│    ├─ pricing.rs  per-1M-token glob pricing + cost calculation               │
+│    └─ data/       embedded providers.json (16 presets) & pricing.json        │
+│                                                                              │
+│  balance/ + secrets.rs                                                       │
+│    ├─ secrets.rs   Windows Credential Manager via keyring v3                 │
+│    ├─ adapters.rs  DeepSeek, Kimi, SiliconFlow, OpenRouter                   │
+│    └─ scheduler.rs periodic background refresh (default 15m, min 1m)         │
+│                                                                              │
+│  storage.rs  SQLite v2 (WAL): requests + balance_snapshots                   │
+│  commands.rs 18 Tauri IPC commands                                           │
+│  main.rs     single-instance, autostart, tray, --proxy-only CLI mode         │
+└──────────────────────────┬─────────────────────────────────▲─────────────────┘
+                           │ emit events                     │ invoke()
+                           │ request-recorded                │
+                           │ balances-updated                │
+                           │ proxy-status                    │
+                           ▼                                 │
+┌─────────────────── Frontend (React 18 + WebView2) ─────────┴─────────────────┐
+│  App.tsx          3-state window shell + event listeners + geometry sync     │
+│  stores/useStore  Zustand state & IPC wrappers                               │
+│  useWindowDrag    Tauri 2 onMoved + debounce drag & edge snapping            │
+│  lib/             windowGeometry.ts (pure) + windowTauri.ts (apply/animate)  │
+│  components/      FloatingBar / QuickInfo / DetailPanel (4 tabs) / Settings  │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
 
-Key paths: `src/lib/` (window geometry and child windows), `src/hooks/useWindowDrag.ts` (drag and snap),
-`src/components/` (10 components, responsibilities in §5.3), `src-tauri/src/` (main/commands/poller/storage/models),
-`tools/` (build.ps1, registry-proxy.mjs, gen-icon.mjs, test-window-geometry.cjs).
-For the complete directory tree see the repository root [README.md](../README.md).
+## 3. Pure-Logic Crate: `src-tauri/crates/tm-core`
 
-## 4. Backend
+Zero runtime I/O dependencies (only `serde` and `serde_json`). Reused by both the proxy runtime and unit tests:
 
-### 4.1 Data model (models.rs)
+- **`sse.rs`**: Incremental `SseParser` that handles `\r\n`, `\n`, partial UTF-8/line splits across arbitrary TCP/chunk boundaries, `event:`, `data:`, and `[DONE]` markers.
+- **`usage.rs`**: Parses non-streaming JSON and streaming SSE events into a unified `Usage { input, cached_input, cache_write, output, reasoning }` with a strict **no-double-counting contract**:
+  - `input` **includes** `cached_input` and `cache_write`.
+    - For `anthropic_messages`, `input_tokens` only reports uncached tokens, so `tm-core` normalizes `input = input_tokens + cache_read_input_tokens + cache_creation_input_tokens`.
+  - `output` **includes** `reasoning`.
+    - For `gemini`, `thoughtsTokenCount` is separate from `candidatesTokenCount`, so `tm-core` normalizes `output = candidatesTokenCount + thoughtsTokenCount`.
+- **`pricing.rs`**: `PricingTable` with case-insensitive glob matching (`*` and `?`) against `model` ID and optional `provider` filter. Rates are **per 1M tokens** (`input`, `input_cache_hit`, `cache_write`, `output`). Missing `input_cache_hit` or `cache_write` falls back to `input`; missing `input` or `output` yields no cost (`None` → recorded as `0.0` in the rule's currency).
+- **`data/providers.json` & `data/pricing.json`**: Embedded via `include_str!` (`DEFAULT_PROVIDERS_JSON` / `DEFAULT_PRICING_JSON`) with `updatedAt` and source URLs.
 
-| Struct | Key fields |
-|---|---|
-| `ModelConfig` | id, name, provider (**actually used as the request body's model**), apiEndpoint, apiKey, inputPrice, outputPrice, currency, responsePath |
-| `ResponsePath` | dot paths for inputTokens / outputTokens / totalTokens, defaulting to `usage.prompt_tokens` and so on |
-| `UsageRecord` | timestamp (epoch seconds), inputTokens, outputTokens, totalTokens, cost |
-| `DailyStats` | the four fields above + requestCount, totalCost |
-| `AppConfig` | models, pollingInterval (default 600000) |
-| `AppState` | config, storage(SQLite), config_path (resolved once at startup, shared by reads and writes) |
+## 4. Local Proxy Pipeline (`src-tauri/src/proxy/`)
 
-All fields are serialized in **camelCase**.
+1. **`server.rs`**:
+   - Binds Axum router strictly to `127.0.0.1:{port}` with two routes: `/:tool/:provider/*rest` and `/:tool/:provider`.
+   - `ProxyManager` holds the running `ProxyHandle` behind a Tokio `Mutex` and supports graceful `restart(enabled, port, ctx)` using a `oneshot` shutdown channel.
+2. **`headers.rs`**:
+   - Strips `host`, `accept-encoding` (ensures uncompressed JSON/SSE for parsing), RFC 7230 hop-by-hop headers (plus any headers named in `Connection`), and `content-length` when the request body is rewritten.
+   - Preserves authentication headers (`authorization`, `x-api-key`, `x-goog-api-key`, `anthropic-version`, etc.) verbatim.
+   - Masks API keys to `first3…last4` (empty string if length ≤ 7) from `Authorization: Bearer`, `x-api-key`, `x-goog-api-key`, or `?key=` query param.
+   - For valid JSON objects where `protocol == openai_chat`, `stream == true`, and `provider.inject_stream_usage == true`, injects `stream_options.include_usage = true` while preserving existing `stream_options` keys.
+3. **`handler.rs`**:
+   - Builds upstream URL via `build_upstream_url(base_url, rest, query)` preserving query strings verbatim.
+   - Reads request body up to **64 MiB** to extract `model` / `stream` and optionally rewrite `stream_options`.
+   - Extracts model ID from Gemini URL paths (`models/{model}:generateContent` / `:streamGenerateContent`) when not present in the JSON body.
+   - **Streaming path**: For 2xx responses with `text/event-stream` (or streaming requests that are not `application/json`), wraps `upstream_resp.bytes_stream()` in `futures_util::stream::unfold`. Every chunk is forwarded immediately to the client **and** fed into `UsageAccumulator`. A `Drop` guard (`StreamRecorder`) guarantees recording even if the client disconnects early.
+   - **Non-streaming / error path**: Reads the body, parses usage on 2xx or extracts a truncated error summary (max 500 chars) on non-2xx, persists to SQLite, and returns the upstream status code, headers, and body verbatim.
+   - **Pricing resolution**: Hot-reloads `<app_config_dir>/pricing_overrides.json` whenever its modification time changes; override rules take precedence over embedded `pricing.json`.
+   - **Side-channel errors**: Unknown provider returns `404 provider_not_found`; upstream connection failures return `502 proxy_upstream_error` (and are recorded in `requests`).
 
-### 4.2 Entry point (main.rs)
+### Standalone `--proxy-only` Mode (`main.rs`)
 
-1. **Single-instance guard**: named mutex `TokenMeter.SingleInstance`; when an instance already exists, it fires the named event `TokenMeter.ActivateWindow`
-   to bring the other instance's main window to the front and then this process exits (guaranteeing one tray and one polling loop, avoiding double billing);
-2. `env_logger` defaults to info; `load_config()` resolves the config path: **if config.json exists in the working directory use it, otherwise use the directory containing the exe**;
-   on a parse failure it first backs up `config.json.bak.<timestamp>` and then resets;
-3. Initialize SQLite (`usage_data.db` in the same directory as the config), construct `AppState` and inject it with `manage()`;
-4. System tray: show main window / hide main window / quit (`app.exit(0)` for a graceful exit);
-5. `setup` starts the polling thread + a thread waiting for the "duplicate launch" signal;
-6. `invoke_handler` registers all commands (for the list see [api-design.md](api-design.md)).
+For headless verification and E2E testing, launching the binary with:
 
-### 4.3 Command layer (commands.rs)
+```text
+token-meter.exe --proxy-only --config <path> --db <path> [--pricing <path>] [--port <n>]
+```
 
-- Model create/update/delete modify memory first and then write to disk; disk writes share `AppState.config_path`;
-- Today's stats query SQLite records for the current day directly and aggregate them (`compute_stats` is the single implementation, so summation logic does not diverge across call sites);
-- History query/export/cleanup/logs/autostart are thin wrappers over `storage.rs` and the Win32 registry respectively;
-- Autostart key: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TokenMeter` = exe path.
+skips Tauri/WebView2 initialization, binds the real proxy listener (supports `--port 0`), prints `READY {"port":<bound>}` to stdout, and gracefully stops when stdin closes or `Ctrl-C` is received.
 
-### 4.4 Poller (poller.rs)
+## 5. Balances & Secret Storage
 
-- `http_client()`: a single global `reqwest::Client` (`OnceLock`, 30s timeout) that reuses connections;
-- `send_chat_request` is shared by polling and "Test connection"; on success it reads values by `responsePath` (supporting `choices[0].xxx` subscripts),
-  and when totalTokens is missing it falls back to input + output; if all three are 0 it logs a warn (hinting that the response path may be wrong);
-- Cost = input ÷ 1000 × inputPrice + output ÷ 1000 × outputPrice (the unit price is "per 1K tokens");
-- After the record is written to SQLite (`insert_record`) it calls `emit_all("usage-updated")`;
-- It pushes `poll-status` (including the failure reason) only when the polling/failure state **changes**, not on every round;
-- Fixed cadence: it times from "the start of this round", sleep = interval − this round's duration (minimum 1s), so a slow request does not stretch the period.
+- **`secrets.rs`**: Abstracts OS credential storage behind `SecretStore`. Production uses `KeyringSecretStore` backed by **Windows Credential Manager** (`keyring` v3, `windows-native`) under service name `"TokenMeter"` and account key `"balance:{provider_id}"`. Raw keys are never logged, returned to the frontend, or written to disk.
+- **`balance/adapters.rs`**: Official read-only HTTP GET adapters using `Authorization: Bearer <key>` for `deepseek`, `kimi`, `siliconflow`, and `openrouter`. Any echoed API key in error responses is redacted with `[REDACTED]`.
+- **`balance/scheduler.rs`**: Starts 5 seconds after launch and loops every `max(1, config.balanceRefreshMinutes)` minutes. Per-provider errors are collected without aborting other providers, snapshots are written to `balance_snapshots`, and `balances-updated` is emitted to the frontend.
 
-### 4.5 Storage (storage.rs, SQLite)
+## 6. Storage v2 & Configuration
 
-| Table | Key columns |
-|---|---|
-| `usage_records` | id, model_id, provider, api_key_mask, timestamp, input/output/total_tokens, cost, ignored |
-| `debug_logs` | id, timestamp, level, module, message, detail, user_id |
+All runtime files live in Tauri 2 OS-standard application directories (no migration from v1 `usage_data.db`):
 
-- Statistics count only records with `ignored = 0`; ignoring/unignoring simply flips that flag;
-- The default retention period is 3 months: at startup the frontend asks "export CSV or clean up"; `cleanup_before` deletes by date;
-- The log table supports "debug log" troubleshooting (network failures, denied permissions, database locks, and so on).
-
-## 5. Frontend
-
-### 5.1 Window three states and geometry rules
-
-| State | Size (logical pixels) | Content |
+| File | Directory | Purpose |
 |---|---|---|
-| `docked` | 22×130 | FloatingBar: edge-docked vertical bar, the whole bar is draggable |
-| `hovering` | 320×400 | QuickInfo: usage overview, click to open details |
-| `expanded` | 400×640 | DetailPanel: Today / History / Settings tabs |
+| `config.json` | `app_config_dir` | Config v2 (proxy settings, providers, budget, retentionDays, balanceRefreshMinutes). Corrupt files are backed up to `config.json.bak.<timestamp>` before resetting. |
+| `pricing_overrides.json` | `app_config_dir` | Optional user pricing table overriding embedded `pricing.json`. |
+| `tokenmeter.db` | `app_data_dir` | SQLite v2 database (WAL mode, `busy_timeout = 5000`, `foreign_keys = ON`). |
 
-Window geometry has **only one path**: `edgeState`/`dockSide` change → `computeTargetRect()` (pure function) → `animateToRect()`.
+### SQLite Schema (`tokenmeter.db`)
 
-1. `docked` always sticks to the left/right screen edge (vertically clamped too, so the vertical bar never runs off the screen);
-2. If `hovering/expanded` was originally docked it expands inward with that edge as the anchor (right-docked → expands to the left); otherwise it stays where it is and is only clamped;
-3. Every rectangle is clamped inside the **monitor work area**: work area = the display bounds from `currentMonitor()` minus the taskbar margin
-   derived from Chromium's `screen.avail*`, so an expanded panel is never clipped by the taskbar or the bottom of the screen;
-4. Size and position are applied in the same frame + a 140ms `easeOutCubic` slide transition (`SLIDE_DURATION`); the first positioning at startup is not animated;
-5. It collapses `HOVER_HIDE_DELAY`(260ms) after the mouse leaves; right after collapsing it ignores mouse-enter for `HOVER_COOLDOWN`(420ms),
-   and it requires the mouse to have left the edge bar first, avoiding the "pointer is still on the bar when collapse is clicked → it immediately pops open again" case;
-6. It does not auto-collapse while dragging, or while the add/edit child window is open (`dragging` / `childWindowOpen`).
+- **`requests`**: `id`, `ts`, `tool`, `provider_id`, `model`, `key_mask`, `protocol`, `stream`, `status`, `latency_ms`, `input`, `cached_input`, `cache_write`, `output`, `reasoning`, `cost`, `currency`, `error`
+  - Indexes: `idx_requests_ts(ts)`, `idx_requests_provider(provider_id)`, `idx_requests_tool(tool)`
+- **`balance_snapshots`**: `id`, `ts`, `provider_id`, `currency`, `balance`, `raw_json`
+  - Index: `idx_balance_provider_ts(provider_id, ts)`
 
-### 5.2 Drag and snap (hooks/useWindowDrag.ts)
+On startup, `cleanup_older_than_days(config.retention_days)` deletes expired rows from both tables (default **90 days**).
 
-- On left-button press (the target is not `button/a/input/textarea/select/[data-no-drag]`) it captures the pointer, and once the movement exceeds 5px it calls `startDragging()`
-  to hand over to system dragging (follows the pointer, no ghosting);
-- During system dragging the WebView receives no `pointerup`, so position is polled every 60ms: after being stationary for `DRAG_SETTLE_MS`(400ms) in a row it considers the pointer released,
-  and when a real `pointerup` arrives the threshold drops to 150ms (so "a pause in the middle of a drag" is not mistaken for a release);
-- Release placement: distance to the left/right screen edge < `SNAP_MARGIN`(32px) → snap and dock (record `dockSide`, `edgeState → docked`);
-  otherwise it stays where it is and is clamped back into the work area, and **if it is still the 22px vertical bar it is restored to the normal floating size** (it never gets stuck as a small bar);
-  520ms after snapping it re-checks once, preventing "it docked but was then dragged away again" when system dragging has not finished.
+## 7. Frontend Architecture
 
-### 5.3 Component responsibilities
+### 7.1 Three-State Overlay & Geometry
 
-- `FloatingBar`: edge-docked vertical bar (the docking direction determines which side it hugs), the whole bar is draggable; hover expansion is decided centrally by App;
-- `QuickInfo`: overview (input/output/today's cost + the reason for the most recent polling failure), click to open details;
-- `DetailPanel`: model list (select/edit/delete with a confirmation prompt), inline today's stats, header "+ Add / ↻ Poll / Collapse",
-  and the Today / History / Settings tabs; the Settings tab contains the "launch at startup" toggle and version info;
-- `HistoryPanel` + `DatePicker` + `DailyDetailCard` + `CostChart`: query a given day's details by Key/model/total,
-  the last 7 days' cost trend, the record list, and ignore actions;
-- `ModelManager`: add/edit form (template, name, model ID, endpoint, Key, unit price and currency, response path, Test connection, save);
-  **rendered only as a separate window**: borderless + transparent, the page draws its own rounded panel (draggable title bar, ✕/Esc to close, buttons pinned to the bottom),
-  it opens next to the main window in an empty spot, and before closing it notifies the main window to release "stay expanded";
-- `PollErrorAlert` / `DataCleanupDialog`: polling-failure alert; asks whether to export or clean up when the data retention period expires.
+| State | Size (logical px) | Component | Notes |
+|---|---|---|---|
+| `docked` | `22 × 130` | `FloatingBar` | Vertical primary-currency spend, budget/activity edge bar, real status dot, multi-currency badge |
+| `hovering` | `320 × 400` | `QuickInfo` | Today's per-currency totals, KPI strip (requests / tokens / cache hit rate / errors), Top 3 providers & tools, balances, relative last-request time (ticks every 5s) |
+| `expanded` | `400 × 640` | `DetailPanel` | 4-tab layout: **概览 (Overview)**, **请求流水 (Requests)**, **接入 (Connect)**, **设置 (Settings)** |
 
-### 5.4 State management (stores/useStore.ts)
+- **Single geometry pipeline**: `edgeState` / `dockSide` → `computeTargetRect()` (`src/lib/windowGeometry.ts`, pure) → `animateToRect()` (`src/lib/windowTauri.ts`, 140ms `easeOutCubic`).
+- **Work area clamping**: Subtracts taskbar margins using Chromium `screen.avail*` so panels are never clipped.
+- **Hover debounce**: `HOVER_HIDE_DELAY = 260ms`, `HOVER_COOLDOWN = 420ms`, pointer must leave the docked bar before re-arming hover.
 
-- Runtime state: `models`, `stats` (today's stats per model), `pollStatus`, `selectedModelId`, `edgeState`,
-  `dockSide`, `dragging`, `childWindowOpen`;
-- History query state: `queryDimension` / `queryFilter` / `selectedDate` / `dailyDetail` / `dailyCosts` /
-  `apiKeyList` / `dailyRecords` / `showIgnored`;
-- All backend interaction is wrapped in actions (`invoke`); components never call Tauri directly.
+### 7.2 Drag & Edge Snapping (`src/hooks/useWindowDrag.ts`)
 
-## 6. Packaging and runtime shape
+Tauri 2 replaces the legacy 400ms position-polling loop with native **`onMoved` event + debounce**:
+1. Pointer down outside interactive controls captures the pointer.
+2. Movement > `5px` subscribes to `app.onMoved(...)` and invokes `app.startDragging()`.
+3. Each `onMoved` event resets the settle debounce (`DRAG_SETTLE_MS = 400ms`, shortened to `150ms` after a real `pointerup`).
+4. On settle, distance to left/right edge < `SNAP_MARGIN = 32px` snaps and docks; otherwise clamps in place and expands out of `docked` if needed. A single re-check runs `520ms` later in case the OS finished moving late.
 
-- The main window is transparent/borderless/always-on-top/skipTaskbar; the first frame is already the docked size (22×130), avoiding a large window flashing at startup;
-- Frontend `pnpm build` → `dist/`, embedded by Rust with `--features custom-protocol`; if it is missing the result is a blank screen;
-- Installer: `pnpm tauri build --features custom-protocol` → `src-tauri\target\release\bundle\nsis\TokenMeter_0.1.0_x64-setup.exe`;
-- On restricted networks `tools/build.ps1` tries a normal `cargo fetch` first, and if that fails it starts the local mirror proxy `tools/registry-proxy.mjs` before building.
+### 7.3 Four-Tab Detail Panel & In-Panel Settings
 
-## 7. Known limitations
+- **OverviewTab**: Time range switcher (`today` / `7d` / `30d`), currency-safe totals, custom SVG `StackedBarChart` (input / output / cache / reasoning), breakdowns by tool, provider, and model, and balance cards.
+- **RequestsTab**: Live stream insertion from `request-recorded`, cursor pagination (`before`), filters by provider/tool, RFC 4180 CSV export.
+- **ConnectTab**: Live proxy status, copyable `http://127.0.0.1:{port}/{tool}/{provider}` URLs and config snippets (`src/utils/snippets.ts`), link to integration guides.
+- **SettingsTab** (4 sub-sections, replacing the old child window):
+  - `ProvidersSection`: in-panel add/edit/delete provider form with 16 built-in presets.
+  - `BalanceKeysSection`: save/clear read-only balance keys in Windows Credential Manager and manual refresh.
+  - `PricingSection`: edit and save `pricing_overrides.json`.
+  - `GeneralSection`: proxy enable/port + restart, daily budget + currency, retention days, balance refresh interval, and autostart toggle.
 
-- Windows only; depends on the system WebView2;
-- Polling incurs real charges (one minimal request per model per cycle); the 10-minute default is about controlling cost, not a technical ceiling;
-- Work-area derivation relies on Chromium's `screen.avail*` (multi-monitor + a taskbar docked on one side is already handled via margins, but it is not ±1px accurate);
-- Drag release is still approximated by "position stationary for 400ms" (no pointerup is available during system dragging), without adopting Win32 `GetAsyncKeyState`.
+### 7.4 State & Events (`src/stores/useStore.ts`)
+
+All IPC calls and event subscriptions are centralized in Zustand. Errors surface in `ErrorBanner` / `ToastBanner`, and the root is wrapped in `ErrorBoundary`.

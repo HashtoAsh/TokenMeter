@@ -1,83 +1,101 @@
-# TokenMeter — Tech Stack
+# TokenMeter — Tech Stack (v0.2.0)
 
 ## 1. Overview
 
-| Layer | Technology | Version (per the manifest files) |
+| Layer | Technology | Version (from manifests) |
 |---|---|---|
-| Desktop framework | Tauri (Rust) | `tauri` 1.5 / `tauri-build` 1.5 |
-| Frontend | React + TypeScript | ^18.2 / ^5.2 |
-| Build | Vite | ^4.5 (Tailwind ^3.4 + postcss/autoprefixer) |
-| State management | Zustand | ^4.4 |
-| Tauri JS API / CLI | `@tauri-apps/api` / `@tauri-apps/cli` | ^1.5 / ^1.6 |
-| Storage | SQLite (`rusqlite`, bundled) | 0.31 |
-| Platform | Windows only (WebView2) | — |
+| Desktop framework | Tauri 2 (Rust) | `tauri` 2 / `tauri-build` 2 |
+| Local HTTP proxy | Axum + Reqwest | `axum` 0.7 / `reqwest` 0.12 (`stream`, `json`, `rustls-tls`) |
+| Core parsing engine | `tm-core` (workspace crate) | `0.2.0` (`serde`, `serde_json` only) |
+| Secret storage | Windows Credential Manager | `keyring` 3 (`windows-native`) |
+| Storage | SQLite (`rusqlite`, bundled) | `0.31` (WAL mode) |
+| Frontend | React + TypeScript | `react` ^18.2.0 / `typescript` ^5.2.0 |
+| Styling & charts | Tailwind CSS + custom SVG | `tailwindcss` ^3.3.0 (no chart library) |
+| Build tool | Vite | `vite` ^4.5.0 |
+| State management | Zustand | `zustand` ^4.4.0 |
+| Tauri JS API / CLI | `@tauri-apps/api` / `@tauri-apps/cli` | `^2` / `^2` |
+| Platform | Windows 10/11 (WebView2) | Node.js ≥ 22.2 for scripts & E2E tests |
 
-## 2. Frontend dependencies (`package.json`)
+## 2. Frontend Dependencies (`package.json`)
 
 | Package | Version | Purpose |
 |---|---|---|
-| `react` / `react-dom` | ^18.2 | UI |
-| `zustand` | ^4.4 | Global state (models/stats/dock state) |
-| `@tauri-apps/api` | ^1.5 | `invoke` / events / window API |
-| Dev dependencies | — | `typescript`, `vite`, `@vitejs/plugin-react`, `tailwindcss`, `autoprefixer`, `postcss`, `@tauri-apps/cli`, `@types/react(-dom)` |
+| `@tauri-apps/api` | `^2` | `invoke`, event listeners, Tauri 2 window API (`onMoved`, `startDragging`, etc.) |
+| `react` / `react-dom` | `^18.2.0` | UI rendering |
+| `zustand` | `^4.4.0` | Global store (config, overview, requests, balances, proxyStatus, edgeState) |
+| Dev dependencies | — | `@tauri-apps/cli@^2`, `typescript@^5.2.0`, `vite@^4.5.0`, `@vitejs/plugin-react@^4.0.0`, `tailwindcss@^3.3.0`, `postcss@^8.4.0`, `autoprefixer@^10.4.0`, `@types/react`, `@types/react-dom`, `@esbuild/win32-x64@0.18.20` |
 
-Scripts: `dev`=`vite`, `build`=`tsc && vite build`, `preview`, `tauri`, `test:geometry`=`node tools/test-window-geometry.cjs`.
+Scripts: `dev` (`vite`), `build` (`tsc && vite build`), `preview` (`vite preview`), `test:geometry` (`node tools/test-window-geometry.cjs`), `tauri` (`tauri`).
 
-**Deliberately not introduced**: component libraries (shadcn/ui and the like), chart libraries (the trend chart is hand-written SVG), routing, ESLint/Prettier.
+**Deliberately omitted:** third-party UI component libraries, chart libraries (`StackedBarChart.tsx` is hand-written SVG), client routers, and runtime telemetry.
 
-## 3. Rust dependencies (`src-tauri/Cargo.toml`)
+## 3. Rust Dependencies
 
-| crate | Version | Purpose |
+### Main crate (`src-tauri/Cargo.toml`, `v0.2.0`)
+
+| Crate | Version / Features | Purpose |
 |---|---|---|
-| `tauri` | 1.5 | Runtime; features enable only `system-tray` + 9 fine-grained `window-*` |
-| `tauri-build` | 1.5 | Build-time validation + asset embedding |
-| `reqwest` | 0.11 | Polling/test requests, with only `json`+`rustls-tls` (not the system schannel) |
-| `tokio` | 1.x | Async runtime (full) |
-| `serde` / `serde_json` | 1.0 | Config and IPC serialization |
-| `chrono` | 0.4 | Local-timezone day rollover, timestamps |
-| `rusqlite` | 0.31 (bundled) | SQLite persistence (ships its own SQLite source, no system library needed) |
-| `log` + `env_logger` | 0.4 / 0.10 | Logging (info by default) |
-| `single-instance` | 0.3 | Single-instance mutex |
-| `winreg` | 0.52 | Launch-at-startup registry entry |
-| `dirs` / `hostname` / `uuid` | 5.0 / 0.3 / 1.0 | User identity for the debug log (machine name + random segment) |
+| `tm-core` | path `crates/tm-core` | SSE parser, 4-protocol usage extraction, per-1M-token pricing, embedded presets |
+| `tauri` | `2` (`tray-icon`, `image-png`) | Desktop runtime & system tray |
+| `tauri-build` | `2` | Build-time schema validation & frontend asset embedding |
+| `tauri-plugin-single-instance` | `2` | Single-instance guard (replaces legacy hand-rolled Win32 mutex/event) |
+| `tauri-plugin-autostart` | `2` | Launch at startup (replaces legacy `winreg`) |
+| `axum` | `0.7` | Local HTTP proxy server on `127.0.0.1` |
+| `reqwest` | `0.12` (`default-features = false`, `stream`, `json`, `rustls-tls`) | Streaming proxy forwarding & balance API calls |
+| `futures-util` | `0.3` | `StreamExt` / `stream::unfold` zero-buffer SSE forwarding |
+| `keyring` | `3` (`windows-native`) | Windows Credential Manager storage for balance keys |
+| `tokio` | `1` (`full`) | Async runtime |
+| `rusqlite` | `0.31` (`bundled`) | SQLite v2 persistence (ships bundled SQLite source) |
+| `serde` / `serde_json` | `1.0` | Config, IPC, and JSON payload serialization |
+| `chrono` | `0.4` (`serde`) | Local-timezone day boundaries & timestamps |
+| `uuid` | `1` (`v4`) | Isolated temp DB/test identifiers |
+| `log` / `env_logger` | `0.4` / `0.10` | Structured runtime logging (defaults to `info`) |
 
-Key points:
+### Pure-logic crate (`src-tauri/crates/tm-core/Cargo.toml`, `v0.2.0`)
 
-- `features = { custom-protocol = ["tauri/custom-protocol"] }` decides whether the frontend `dist` is embedded;
-- **Cargo's `tauri` features must correspond one-to-one with `allowlist.window` in `tauri.conf.json`**,
-  and `tauri-build` validates this at build time, so changing one place requires updating the other;
-- Unused capabilities (`http-all` / `notification-all` / `shell-open` / `window-all`) are never enabled.
+Only `serde = "1.0"` (`derive`) and `serde_json = "1.0"`. Zero network, filesystem, or OS dependencies.
 
-## 4. Key project configuration
+## 4. Tauri 2 Configuration & Capabilities
 
-**`tauri.conf.json`**
+**`src-tauri/tauri.conf.json`**
 
-| Item | Value / key points |
+| Setting | Value |
 |---|---|
-| Main window | `label: main`, 22×130 (the first frame is already the edge-docked vertical bar), `transparent`, `decorations: false`, `alwaysOnTop`, `skipTaskbar`, `resizable: false` |
-| allowlist | `all: false`; window enables only create/show/hide/close/setFocus/unminimize/setSize/setPosition/startDragging |
-| CSP | Non-empty conservative policy (`default-src 'self'`, `script-src 'self'`, `object-src 'none'`, etc.) |
-| Packaging | `targets: nsis`, `identifier: com.tokenmeter.app`, icons icons/* |
-| Build | `beforeDevCommand: pnpm dev`, `beforeBuildCommand: pnpm build`, `devPath: http://localhost:1420`, `distDir: ../dist` |
+| `productName` / `version` / `identifier` | `TokenMeter` / `0.2.0` / `com.tokenmeter.app` |
+| Main window | `label: "main"`, `22 × 130`, `resizable: false`, `transparent: true`, `decorations: false`, `alwaysOnTop: true`, `skipTaskbar: true` |
+| CSP | `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'` |
+| Build | `beforeDevCommand: pnpm dev`, `beforeBuildCommand: pnpm build`, `devUrl: http://localhost:1420`, `frontendDist: ../dist` |
+| Bundle | `active: true`, `targets: ["nsis"]`, icons in `src-tauri/icons/` |
 
-**`vite.config.ts`**: port fixed at 1420 (strictPort), `envPrefix: ['VITE_','TAURI_']`, Windows build target chrome105.
+**`src-tauri/capabilities/default.json`** (minimal permissions for window `"main"`):
 
-**Optional local cargo source replacement**: on restricted networks you can point `src-tauri/.cargo/config.toml` at a local mirror
-(`tools/registry-proxy.mjs`, default `http://127.0.0.1:8765/`); that directory is machine-private configuration and must not be committed.
+- Events: `core:event:allow-listen`, `core:event:allow-unlisten`
+- Window: `allow-show`, `allow-hide`, `allow-close`, `allow-set-focus`, `allow-unminimize`, `allow-set-size`, `allow-set-position`, `allow-start-dragging`, `allow-outer-position`, `allow-inner-size`, `allow-scale-factor`, `allow-current-monitor`
+- Autostart: `autostart:allow-enable`, `autostart:allow-disable`, `autostart:allow-is-enabled`
 
-## 5. Platform and runtime
+No HTTP, shell, filesystem, or child-window permissions are granted to the WebView.
 
-- Windows only: transparent/always-on-top/skipTaskbar/tray windows are all Windows semantics; depends on the system WebView2;
-- Environment: Rust stable (MSVC), Node ≥ 22.2 + pnpm, WebView2 Runtime.
+> **Build note:** Tauri 2 **does NOT require `--features custom-protocol`**.
 
-## 6. Icons
+## 5. Design Tokens (`tailwind.config.js`)
 
-`tools/gen-icon.mjs` generates a 1024² source image → `pnpm tauri icon <source image>` produces the full set in `src-tauri/icons/` (ico/icns/png at every size).
+Obsidian glass theme with fixed semantic colors reused across every tab, badge, and chart:
 
-## 7. Storage and configuration
+| Token | Hex | Meaning |
+|---|---|---|
+| `surface.base` / `panel` / `card` / `well` | `#0A0E15` / `#0F1520` / `#141B29` / `#0C111B` | Layered translucent surfaces |
+| `token.input` | `#38BDF8` | Input / prompt tokens |
+| `token.output` | `#A78BFA` | Output / completion tokens |
+| `token.cache` | `#34D399` | Cached input / cache hit |
+| `token.reasoning` | `#FB923C` | Reasoning / thinking tokens |
+| `cost` | `#FBBF24` | Monetary spend |
+| `status.ok` / `warn` / `error` / `idle` | `#34D399` / `#FBBF24` / `#F87171` / `#64748B` | Live proxy, balance & budget state |
 
-- `config.json`: model list + `pollingInterval` (working directory first, otherwise the exe directory);
-- `usage_data.db`: SQLite, two tables `usage_records` (usage, including the `ignored` flag) and `debug_logs` (debug log);
-- No cloud, no telemetry; nothing is written to user directories besides those two files.
+Typography: `Segoe UI Variable Text` / `Segoe UI` for UI, `JetBrains Mono` / `Cascadia Mono` / `Consolas` (with `tabular-nums`) for amounts, tokens, and URLs.
 
-For details see [architecture.md](architecture.md); for fields and commands see [api-design.md](api-design.md).
+## 6. CI & Tooling
+
+- **`.github/workflows/ci.yml`**: Windows CI pipeline running frontend type-check/build, geometry tests, `tm-core` & backend Rust tests, backend build, and proxy E2E tests.
+- **`tools/mock-upstream.mjs`** & **`tools/test-proxy-e2e.mjs`**: Spawns a mock upstream + real `token-meter.exe --proxy-only` binary and asserts all 4 protocols (streaming & non-streaming), error passthrough, header stripping, query preservation, key masking, `include_usage` injection, streaming TTFB < total, and SQLite rows directly via Node's built-in `node:sqlite`.
+- **`tools/test-window-geometry.cjs`**: Pure-logic geometry regression test (22 assertions).
+- **`tools/gen-icon.mjs`**: Generates the 1024×1024 source icon (requires Node ≥ 22.2 `zlib.crc32`).

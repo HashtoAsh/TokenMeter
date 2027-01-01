@@ -1,106 +1,201 @@
-# TokenMeter 用量表
+# TokenMeter
 
 > **English** · [中文](#中文说明)
 
-A lightweight Windows desktop overlay: at a fixed interval it sends one minimal request to each configured LLM API,
-reads the token usage from the response and converts it into a cost, then stays docked to the edge of the screen so
-you can glance at today's spend whenever you like.
+A lightweight **local AI usage gateway + official balance dashboard** packaged as a transparent, edge-docked Windows desktop overlay (Tauri 2 + Rust + React).
 
-> **What the numbers cover**: only the poll/test requests that TokenMeter **itself** sends (the `usage` field in a
-> response covers a single request). They are not the account's total consumption in other tools.
+TokenMeter runs a local HTTP proxy strictly on `127.0.0.1` (default port `17321`). Point your AI editors, CLI tools, desktop clients, or scripts at the local proxy URL to capture **real** token usage, cache hits, reasoning tokens, latency, and estimated cost across every request — with **zero extra polling requests** and **without storing your tool API keys**.
+
+---
 
 ## Features
 
 | Capability | Description |
 |---|---|
-| Edge-docked overlay | Transparent, borderless, always-on-top, hidden from the taskbar; normally a 22×130 vertical bar |
-| Three-state interaction + edge snapping | Bar → hover for the overview → click for details; drag near a screen edge (<32px) and release to dock |
-| Multi-model management | 8 built-in templates (DeepSeek / MiMo / Qwen / Kimi / GLM / MiniMax / ChatGPT / OpenRouter), add & edit |
-| Cost estimation | input/output tokens ÷ 1000 × unit price, displayed in the model's currency (¥ / $ / € …) |
-| Today's stats | request count, input/output/total tokens and today's cost; day rolls over at midnight in the **local timezone** |
-| History | per-day details by API key / model / total, 7-day cost trend, monthly CSV export, anomalous records can be ignored |
-| Scheduled polling | every 10 minutes by default (`pollingInterval`); manual poll available; failures shown in the overview |
-| Data retention | local SQLite (`usage_data.db`), 3 months by default; on startup offers CSV export or cleanup |
-| Desktop integration | system tray, launch at startup (registry), single instance, minimal window permissions + conservative CSP |
-| Security | API Key encrypted in config (XOR + hex), auto-migration from plaintext; global ErrorBoundary |
+| Local usage proxy (`127.0.0.1`) | Routes `http://127.0.0.1:17321/{tool}/{provider}/<rest>` to the configured upstream, preserving query parameters and passing upstream status codes/errors verbatim |
+| Multi-protocol parsing (`tm-core`) | `openai_chat`, `openai_responses`, `anthropic_messages`, and `gemini` — handles both non-streaming JSON and **zero-buffer streaming SSE** responses with cross-chunk line reassembly |
+| Auto `include_usage` injection | For `openai_chat` streaming requests (when `injectStreamUsage` is enabled), automatically injects `stream_options.include_usage: true` while preserving existing options |
+| Per-1M-token pricing | Glob-matched pricing rules (`input`, `input_cache_hit`, `cache_write`, `output`, `currency`) with user overrides; amounts stay strictly separated by currency (never sums USD + CNY) |
+| Official balance dashboard | Read-only balance adapters for **DeepSeek**, **Kimi (Moonshot)**, **SiliconFlow**, and **OpenRouter** with periodic background refresh (default 15 min) |
+| Edge-docked 3-state overlay | Transparent, borderless, always-on-top, hidden from taskbar: **22×130 vertical bar** (today's spend + budget/status bar) → **hover card** (per-currency totals, Top 3 tools & providers, balances, last request time) → **4-tab detail panel** (Overview, Requests, Connect, Settings) |
+| Desktop integration | Tauri 2 system tray, single-instance guard, launch at startup (`tauri-plugin-autostart`), `onMoved`-debounced drag & edge snapping, strict CSP & minimal capabilities |
+| Local SQLite v2 persistence | WAL-mode `tokenmeter.db` storing `requests` and `balance_snapshots` with automatic 90-day retention cleanup and RFC 4180 CSV export |
 
-## Quick start
+## Quick Start with the Proxy
 
-Requirements: Windows 10/11 + WebView2 Runtime + Rust (MSVC) + Node.js ≥ 22.2 + pnpm.
+1. Launch TokenMeter and open the **Settings → Providers** tab to enable or add a provider (16 built-in presets are included).
+2. In your AI tool, set its custom Base URL to:
 
-    pnpm install
-    pnpm tauri dev                                 # dev: Vite(1420) + debug backend, frontend hot reload
-    pnpm tauri build --features custom-protocol    # package: NSIS installer
-    node tools/test-window-geometry.cjs            # regression test for docking/expanding geometry (22 assertions)
+```text
+http://127.0.0.1:17321/{tool}/{provider}
+```
 
-Artifacts:
+   - `{tool}`: any short lowercase label for grouping requests in TokenMeter (e.g., `cline`, `roo`, `aider`, `script`).
+   - `{provider}`: the provider ID configured in TokenMeter (e.g., `deepseek`, `kimi`, `openrouter`, `openai`, `anthropic`).
+   - Keep your **real API key** inside the tool itself.
 
-- Installer `src-tauri\target\release\bundle\nsis\TokenMeter_0.1.0_x64-setup.exe`
-- Portable build `cargo build --release --features custom-protocol` → `src-tauri\target\release\TokenMeter.exe`
+3. **Concrete example (OpenAI SDK / `curl` against DeepSeek):**
 
-`--features custom-protocol` is required; without it the frontend `dist` is not embedded and the app shows a blank
-screen at runtime. See [docs/quick-start.md](docs/quick-start.md) for details.
+```bash
+curl http://127.0.0.1:17321/script/deepseek/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $DEEPSEEK_API_KEY" \
+  -d '{
+    "model": "deepseek-chat",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'
+```
 
-## First run
+   TokenMeter forwards this request to `https://api.deepseek.com/v1/chat/completions`, injects `stream_options.include_usage: true`, streams SSE chunks straight through without buffering, records tokens/cost/latency under tool `script` and provider `deepseek`, and pushes a live `request-recorded` event to the UI.
 
-1. Tray/bar → detail panel → **+ Add** → pick a template or fill in the fields → **Test connection** → Save
-2. Fields: name, model ID (the request body's `model`), the full `…/chat/completions` URL, API key,
-   input/output price per 1K tokens, and currency
-3. For an existing model, click **Edit** to change the key / price / endpoint; **↻ Poll** refreshes today's usage
-4. The History tab queries a given day's details by "by key / by model / total" and exports them to CSV
+## Supported Protocols
 
-## Configuration
+| Protocol ID | Typical Endpoints | Usage Fields Parsed |
+|---|---|---|
+| `openai_chat` | `/v1/chat/completions` | `prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens`, DeepSeek `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` |
+| `openai_responses` | `/v1/responses` | `response.completed` event: `usage.input_tokens`, `output_tokens`, `input_tokens_details.cached_tokens` |
+| `anthropic_messages` | `/v1/messages` | `message_start.message.usage` + `message_delta.usage` (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`) — normalized so `input` includes cached/write tokens |
+| `gemini` | `/v1beta/models/*:generateContent` / `:streamGenerateContent` | `usageMetadata.promptTokenCount`, `candidatesTokenCount`, `cachedContentTokenCount`, `thoughtsTokenCount` — normalized so `output` includes reasoning/thoughts tokens |
 
-At runtime the app reads and writes `config.json` in the **working directory** (dev) or the **directory of the exe**
-(installed build), and generates the defaults on first launch:
+## Official Balance Adapters
 
-    {
-      "models": [ /* model list, see docs/config.example.json for a sample */ ],
-      "pollingInterval": 600000   // polling interval in milliseconds, 10 minutes by default
-    }
+Balance queries are strictly read-only and run on a configurable interval (default 15 minutes):
 
-- `models[].responsePath` accepts dot paths and array indexes, e.g. `usage.prompt_tokens`, `choices[0].usage.total_tokens`;
-- A corrupt config (JSON parse failure) is first backed up to `config.json.bak.<timestamp>` and only then reset;
-- Fields and command interfaces are documented in [docs/api-design.md](docs/api-design.md).
+| Adapter ID | Provider | Official Endpoint | Currency |
+|---|---|---|---|
+| `deepseek` | DeepSeek | `GET https://api.deepseek.com/user/balance` | `CNY` (preferred) / `USD` |
+| `kimi` | Kimi (Moonshot) | `GET https://api.moonshot.cn/v1/users/me/balance` | `CNY` |
+| `siliconflow` | SiliconFlow | `GET https://api.siliconflow.cn/v1/user/info` | `CNY` |
+| `openrouter` | OpenRouter | `GET https://openrouter.ai/api/v1/credits` | `USD` (`total_credits - total_usage`) |
 
-## Project layout
+Providers without a public balance API display `"该厂商未提供余额接口"` (no scraping or embedded browser cookies).
 
-    TokenMeter/
-    ├── src/                      # frontend: React 18 + TS + Tailwind + Zustand
-    │   ├── App.tsx               # the three states; the single entry point from dock state to window geometry
-    │   ├── layout.ts             # per-state sizes, snapping/cooldown/animation parameters
-    │   ├── lib/                  # windowGeometry (pure geometry) / windowTauri (execution layer) / addModelWindow (child window)
-    │   ├── hooks/useWindowDrag.ts# drag + edge snapping
-    │   ├── components/           # FloatingBar / QuickInfo / DetailPanel / ModelManager / HistoryPanel …
-    │   └── stores/useStore.ts    # Zustand: models/stats/edgeState/dockSide + invoke wrappers
-    ├── src-tauri/                # backend: Rust + Tauri 1.x
-    │   ├── src/                  # main.rs / commands.rs / poller.rs / storage.rs / models.rs / crypto.rs
-    │   ├── tauri.conf.json       # window, allowlist, CSP, bundle targets
-    │   └── Cargo.toml
-    ├── tools/                    # build.ps1 / registry-proxy.mjs / gen-icon.mjs / test-window-geometry.cjs
-    ├── docs/                     # architecture / API / quick start / tech stack / third-party licenses
-    ├── output/                   # release artifacts (installer + portable build)
-    └── LICENSE                   # MIT
+## Supported Tools & Integrations
+
+Works with tools that allow a custom `http://127.0.0.1` base URL:
+
+- **IDE extensions / editors**: Cline, Roo Code, Kilo Code, Continue, Zed
+- **Desktop / web clients**: Cherry Studio, Chatbox, LobeChat (desktop/local)
+- **CLI / agents / harnesses**: OpenCode, Aider, ZCode, DeepSeek Harness (`dsh`), Deep Code CLI
+- **Self-hosted workflows & scripts**: Dify (self-hosted), n8n (self-hosted), custom OpenAI / Anthropic / Gemini SDK scripts
+
+> **Not supported:** **Cursor** and **Windsurf** — their custom base URLs are routed through vendor cloud servers and cannot reach `127.0.0.1` on your machine.
+
+See the complete step-by-step setup guides:
+- English: [docs/integrations.md](docs/integrations.md)
+- 中文: [docs/integrations.ZH.md](docs/integrations.ZH.md)
+
+Built-in provider presets and reference pricing live in `src-tauri/crates/tm-core/data/providers.json` and `src-tauri/crates/tm-core/data/pricing.json` (16 presets including DeepSeek, Kimi, Zhipu GLM OpenAI & Anthropic, Alibaba DashScope, SiliconFlow, Volcengine Ark, MiniMax, Xiaomi MiMo, OpenAI, Anthropic, Google Gemini OpenAI-compatible, OpenRouter, xAI, Mistral, and Groq).
+
+## Security Model
+
+- **Zero storage of tool API keys:** The local proxy forwards `Authorization`, `x-api-key`, and `x-goog-api-key` headers directly upstream in memory. Only a masked fingerprint (`first3…last4`, e.g. `sk-…abcd`) is recorded in SQLite `requests.key_mask`; keys ≤ 7 characters are omitted entirely.
+- **OS-native secret storage for balance keys:** Optional read-only balance API keys are stored exclusively in **Windows Credential Manager** via `keyring` v3 (`windows-native`). They are never written to `config.json`, SQLite, or logs (no plaintext or XOR obfuscation).
+- **Loopback-only binding:** The Axum proxy binds exclusively to `127.0.0.1:{port}` and never exposes a LAN interface.
+- **Minimal Tauri 2 permissions & CSP:** Capabilities in `src-tauri/capabilities/default.json` grant only required window/event/autostart permissions, paired with a strict Content Security Policy.
+
+## Build, Package & Test (Tauri 2)
+
+Requirements: Windows 10/11 + WebView2 Runtime + Rust (stable, MSVC) + Node.js ≥ 22.2 + pnpm.
+
+> **Important (Tauri 2):** Tauri 2 **does NOT require `--features custom-protocol`** (the old Tauri 1 feature flag was removed). `tauri build` embeds `dist/` automatically.
+
+```bash
+# Install dependencies
+pnpm install --frozen-lockfile
+
+# Development (Vite on :1420 + debug backend with hot reload)
+pnpm tauri dev
+
+# Frontend type-check & production build
+pnpm exec tsc --noEmit
+pnpm build
+
+# Package NSIS installer (no --features custom-protocol needed)
+pnpm tauri build
+
+# Build debug/release backend binary
+cargo build --manifest-path src-tauri/Cargo.toml
+cargo build --release --manifest-path src-tauri/Cargo.toml
+```
+
+### Verification & Tests
+
+```bash
+# Pure-logic geometry regression test (22 assertions)
+node tools/test-window-geometry.cjs
+
+# Rust unit tests: parser/pricing crate & Tauri backend
+cargo test --manifest-path src-tauri/crates/tm-core/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml
+
+# Real end-to-end proxy test (launches mock upstream + token-meter.exe --proxy-only)
+node tools/test-proxy-e2e.mjs
+```
+
+Build outputs:
+- Installer: `src-tauri\target\release\bundle\nsis\TokenMeter_0.2.0_x64-setup.exe`
+- Portable binary: `src-tauri\target\release\TokenMeter.exe`
+
+## Project Layout
+
+```text
+TokenMeter/
+├── src/                           # Frontend: React 18 + TypeScript + Tailwind + Zustand
+│   ├── App.tsx                    # 3-state window shell & event subscriptions
+│   ├── layout.ts                  # Sizes, snapping, hover cooldown, slide duration
+│   ├── types.ts                   # IPC & event TypeScript contracts
+│   ├── hooks/useWindowDrag.ts     # Tauri 2 onMoved-debounced drag & edge snap
+│   ├── lib/                       # windowGeometry.ts (pure) / windowTauri.ts
+│   ├── utils/                     # money.ts / snippets.ts
+│   ├── stores/useStore.ts         # Zustand state + Tauri invoke wrappers
+│   └── components/                # FloatingBar / QuickInfo / DetailPanel / 4 tabs / settings
+├── src-tauri/                     # Backend: Rust + Tauri 2
+│   ├── crates/tm-core/            # Pure-logic SSE parser, 4-protocol usage, pricing + data/*.json
+│   ├── src/
+│   │   ├── main.rs                # Tray, single-instance, autostart, --proxy-only CLI
+│   │   ├── commands.rs            # 18 Tauri IPC commands
+│   │   ├── models.rs              # Config v2, DTOs, AppState
+│   │   ├── storage.rs             # SQLite v2 (requests, balance_snapshots)
+│   │   ├── secrets.rs             # Windows Credential Manager (keyring v3)
+│   │   ├── proxy/                 # Axum 0.7 local streaming proxy (handler/headers/server)
+│   │   └── balance/               # 4 official balance adapters + periodic scheduler
+│   ├── capabilities/default.json  # Tauri 2 minimal permissions
+│   ├── tauri.conf.json
+│   └── Cargo.toml
+├── tools/                         # test-window-geometry.cjs / mock-upstream.mjs / test-proxy-e2e.mjs / gen-icon.mjs
+├── docs/                          # Architecture, API, quick start, tech stack, integrations
+├── .github/workflows/ci.yml       # Windows CI pipeline
+└── LICENSE                        # MIT
+```
 
 ## Documentation
 
-- [docs/quick-start.md](docs/quick-start.md) — environment, build and packaging, usage, troubleshooting
-- [docs/architecture.md](docs/architecture.md) — module breakdown, data flow, window state machine, storage
-- [docs/api-design.md](docs/api-design.md) — Tauri commands and events, config schema, HTTP request shape
-- [docs/tech-stack.md](docs/tech-stack.md) — the actual dependency list and key engineering configuration
+- [docs/integrations.md](docs/integrations.md) / [docs/integrations.ZH.md](docs/integrations.ZH.md) — tool-by-tool proxy setup & compatibility matrix
+- [docs/quick-start.md](docs/quick-start.md) — prerequisites, build/packaging (Tauri 2), usage, FAQ
+- [docs/architecture.md](docs/architecture.md) — module architecture, proxy pipeline, window state machine, storage v2
+- [docs/api-design.md](docs/api-design.md) — proxy HTTP contract, 18 Tauri commands, 3 events, config v2 schema
+- [docs/tech-stack.md](docs/tech-stack.md) — exact dependencies, capabilities, Tailwind design tokens
 - [docs/third-party-licenses.md](docs/third-party-licenses.md) — third-party dependency licenses
 
 ## Changelog
 
+### v0.2.0
+
+Complete rewrite from the polling-probe v0.1.0 to a **local AI usage gateway + official balance dashboard**:
+
+- **Replaced polling with a local streaming proxy** (`axum 0.7` + `reqwest 0.12` on `127.0.0.1:17321/{tool}/{provider}`): zero extra API spend, captures real usage across tools, zero-buffer SSE streaming, automatic `stream_options.include_usage` injection, `--proxy-only` mode for E2E testing.
+- **Added pure-logic `tm-core` crate**: incremental SSE parser, 4-protocol usage normalization (`openai_chat`, `openai_responses`, `anthropic_messages`, `gemini`), per-1M-token glob pricing with cache-hit/cache-write rates, 16 built-in provider presets & reference pricing JSONs.
+- **Removed legacy insecure components**: deleted `poller.rs`, `responsePath`, chat-probe connection tests, and XOR `crypto.rs`.
+- **Official balance adapters + Windows Credential Manager**: read-only balance queries for DeepSeek, Kimi, SiliconFlow, and OpenRouter using `keyring` v3 (`windows-native`).
+- **Upgraded to Tauri 2**: migrated tray, `tauri-plugin-single-instance`, `tauri-plugin-autostart`, minimal `capabilities/default.json`, removed `--features custom-protocol`, switched drag settlement from 400ms polling to `onMoved` + debounce.
+- **Redesigned UI & storage v2**: Obsidian glass design tokens, real status indicators, vertical spend on the 22×130 edge bar, currency-safe aggregations, 4-tab detail panel (Overview, Requests with live updates & CSV export, Connect with copyable URLs/snippets, Settings with in-panel provider editor), custom SVG stacked bar chart, SQLite v2 (`requests` + `balance_snapshots`) in OS app dirs.
+- **Added Windows CI workflow** (`.github/workflows/ci.yml`), `tools/mock-upstream.mjs`, and `tools/test-proxy-e2e.mjs`.
+
 ### v0.1.0
 
-- Three-state overlay interaction, drag and edge snapping, system tray
-- Model management (8 templates including DeepSeek / MiMo / Qwen / Kimi / GLM / MiniMax / ChatGPT / OpenRouter)
-- Automatic polling every 10 minutes; today's token/cost stats (local-timezone day boundary, per-currency display)
-- SQLite persistence, history queries and monthly CSV export, record ignoring, retention policy, launch at startup
-- Single instance; window permissions declared only where used + conservative CSP
-- API Key encrypted in config; global ErrorBoundary; Mutex poison handling; graceful DB init failure
-- Tauri 1.x + single-file NSIS installer
+- Initial Tauri 1.x release with edge-docked 3-state overlay, polling-based usage probe, SQLite history, and NSIS installer.
 
 ## License
 
@@ -110,63 +205,106 @@ At runtime the app reads and writes `config.json` in the **working directory** (
 
 # 中文说明
 
-轻量级 Windows 桌面悬浮窗：按固定间隔向已配置的大模型 API 发一次最小请求，读取响应中的 token 用量并折算费用，
-贴边常驻屏幕边缘，随时瞄一眼今日消耗。
+轻量级 **本地 AI 用量网关 + 官方余额看板**，采用透明贴边 Windows 桌面悬浮窗形态（Tauri 2 + Rust + React）。
 
-> **统计口径**：只统计 TokenMeter **自己发出的轮询/测试请求**（响应 `usage` 是单次请求口径），
-> 不代表该账号在其它工具上的全部消耗。
+TokenMeter 仅在本机 `127.0.0.1` 启动 HTTP 代理（默认端口 `17321`）。将你的 AI 编辑器、CLI 工具、桌面客户端或自写脚本的 Base URL 指向本地代理，即可实时精确统计每次真实请求的 Token 用量、缓存命中、推理 Token、延迟与预估费用——**不产生额外轮询费用**，且**代理不保存工具 API Key**。
 
-## 特性
+## 核心特性
 
 | 能力 | 说明 |
 |---|---|
-| 贴边悬浮窗 | 透明、无边框、置顶、不进任务栏；常态是一条 22×130 竖条 |
-| 三态交互 + 边缘吸附 | 竖条 → 鼠标移入概览 → 点击详情；拖动贴近屏幕边缘（<32px）松手自动贴边 |
-| 多模型管理 | 内置 8 个模板（DeepSeek / MiMo / 千问 / Kimi / 智谱GLM / MiniMax / ChatGPT / OpenRouter），可添加与编辑 |
-| 费用估算 | 输入/输出 tokens ÷ 1000 × 单价，按模型币种（¥ / $ / € …）显示 |
-| 今日统计 | 请求次数、输入/输出/总 tokens、今日费用；按**本地时区**零点切日 |
-| 历史查询 | 按 API Key / 模型 / 总计查某日明细，近 7 天费用趋势，导出月度 CSV，可忽略异常记录 |
-| 定时轮询 | 默认每 10 分钟一次（`pollingInterval`），详情面板可 ↻ 手动轮询；失败会在概览与详情中提示原因 |
-| 数据留存 | 本地 SQLite（`usage_data.db`：用量记录 + 调试日志），默认保留 3 个月，启动时提示导出 CSV 或清理 |
-| 桌面集成 | 系统托盘、开机自启动（写注册表）、单实例运行、窗口权限最小化 + 保守 CSP |
-| 安全 | API Key 加密存储（XOR + hex），明文自动迁移；全局 ErrorBoundary |
+| 本地用量代理（`127.0.0.1`） | 将 `http://127.0.0.1:17321/{tool}/{provider}/<rest>` 转发至上游，保留查询参数，原样透传状态码与错误响应 |
+| 四协议流式解析（`tm-core`） | 支持 `openai_chat`、`openai_responses`、`anthropic_messages`、`gemini`；兼容非流式 JSON 与**零缓冲 SSE 流式响应**（自动拼接跨 chunk 半行） |
+| 自动注入 `include_usage` | 对开启 `injectStreamUsage` 的 `openai_chat` 流式请求自动补齐 `stream_options.include_usage: true`，保留已有字段 |
+| 每百万 Token 计价 | 支持模型 ID glob 匹配与 `input` / `input_cache_hit` / `cache_write` / `output` 分项计价，支持本地覆盖表；严格按币种分开展示（绝不把 USD 与 CNY 相加） |
+| 官方余额看板 | 只读余额适配器覆盖 **DeepSeek**、**Kimi（月之暗面）**、**SiliconFlow**、**OpenRouter**，默认每 15 分钟后台刷新 |
+| 三态贴边悬浮窗 | 透明、无边框、置顶、不进任务栏：**22×130 竖条**（竖排今日花费 + 预算/状态条）→ **悬浮卡**（分币种总计、工具/厂商 Top 3、余额、最近请求时间）→ **四标签详情面板**（概览、请求流水、接入、设置） |
+| 桌面集成 | Tauri 2 系统托盘、单实例、开机自启（`tauri-plugin-autostart`）、基于 `onMoved` 防抖的拖动与边缘吸附、严格 CSP 与最小化 capabilities |
+| SQLite v2 持久化 | WAL 模式 `tokenmeter.db`（`requests` + `balance_snapshots`），启动自动清理超期数据（默认 90 天），支持 RFC 4180 CSV 导出 |
 
-## 快速开始
+## 代理快速上手
 
-环境：Windows 10/11 + WebView2 Runtime + Rust（MSVC）+ Node.js ≥ 22.2 + pnpm。
+1. 启动 TokenMeter，在 **设置 → 厂商** 中启用或新增厂商（内置 16 个常用预设）。
+2. 将 AI 工具的自定义 Base URL 改为：
 
-    pnpm install
-    pnpm tauri dev                                 # 开发：Vite(1420) + debug 后端，前端热更新
-    pnpm tauri build --features custom-protocol    # 打包：NSIS 安装包
-    node tools/test-window-geometry.cjs            # 贴边/展开几何的回归测试（22 项断言）
+```text
+http://127.0.0.1:17321/{tool}/{provider}
+```
 
-产物：
+   - `{tool}`：用于分组统计的简短小写标识（如 `cline`、`roo`、`aider`、`script`）。
+   - `{provider}`：在 TokenMeter 中配置的厂商 ID（如 `deepseek`、`kimi`、`openrouter`、`openai`、`anthropic`）。
+   - 真实的 API Key 仍保留在工具自身配置中。
 
-- 安装包 `src-tauri\target\release\bundle\nsis\TokenMeter_0.1.0_x64-setup.exe`
-- 便携版 `cargo build --release --features custom-protocol` → `src-tauri\target\release\TokenMeter.exe`
+3. **示例（使用 `curl` 经由代理调用 DeepSeek）：**
 
-必须带 `--features custom-protocol`，否则前端 `dist` 不会被内嵌，运行时会白屏。详见 [docs/quick-start.md](docs/quick-start.md)。
+```bash
+curl http://127.0.0.1:17321/script/deepseek/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $DEEPSEEK_API_KEY" \
+  -d '{
+    "model": "deepseek-chat",
+    "stream": true,
+    "messages": [{"role": "user", "content": "你好"}]
+  }'
+```
 
-## 首次使用
+   请求会被流式转发至 `https://api.deepseek.com/v1/chat/completions`，自动注入 `stream_options.include_usage: true`，边转发边解析用量并写入 SQLite，随后通过 `request-recorded` 事件实时推送到界面。
 
-1. 托盘/悬浮条 → 详情面板 → **+ 添加** → 选模板或手填 → **测试连接** → 保存
-2. 需要填写：名称、模型 ID（即请求体 `model`）、完整 `…/chat/completions` 地址、API Key、
-   每 1K tokens 的输入/输出单价、币种
-3. 既有模型可点 **编辑** 修改 Key / 价格 / 端点；**↻ 轮询** 手动刷新一次今日用量
-4. 历史页可切"按 Key / 按模型 / 总计"查询某日明细并导出 CSV
+## 支持的协议与余额适配器
 
-## 配置
+- **协议**：`openai_chat`、`openai_responses`、`anthropic_messages`、`gemini`（详见英文表或 [docs/api-design.md](docs/api-design.md)）。
+- **官方只读余额接口**：`deepseek`（`/user/balance`）、`kimi`（`/v1/users/me/balance`）、`siliconflow`（`/v1/user/info`）、`openrouter`（`/api/v1/credits`）。未提供公开余额接口的厂商显示“该厂商未提供余额接口”。
 
-运行时在**工作目录**（开发）或 **exe 所在目录**（安装版）读写 `config.json`，首次启动自动生成默认值：
+## 支持的工具与接入文档
 
-    {
-      "models": [ /* 模型列表，示例见 docs/config.example.json */ ],
-      "pollingInterval": 600000   // 轮询间隔（毫秒），默认 10 分钟
-    }
+支持可配置 `http://127.0.0.1` 自定义 Base URL 的工具：Cline、Roo Code、Kilo Code、Continue、Cherry Studio、Chatbox、LobeChat（桌面/本地）、OpenCode、Aider、Zed、ZCode、DeepSeek Harness（`dsh`）、Deep Code CLI、本地自部署 Dify / n8n，以及 OpenAI / Anthropic / Gemini SDK 自写脚本。
 
-- `models[].responsePath` 支持点号与数组下标，如 `usage.prompt_tokens`、`choices[0].usage.total_tokens`；
-- 配置损坏（JSON 解析失败）会先备份为 `config.json.bak.<时间戳>` 再重置，不会静默清空；
-- 字段与命令接口见 [docs/api-design.md](docs/api-design.md)。
+> **明确不支持**：**Cursor**、**Windsurf**（自定义 Base URL 经厂商云端转发，无法连接本机 `127.0.0.1`）。
+
+完整接入步骤与兼容性矩阵：
+- 中文：[docs/integrations.ZH.md](docs/integrations.ZH.md)
+- 英文：[docs/integrations.md](docs/integrations.md)
+
+## 安全模型
+
+- **代理不保存工具 API Key**：仅在内存中透传 `Authorization` / `x-api-key` / `x-goog-api-key` 请求头，SQLite 仅保存打码指纹 `key_mask`（前 3 位 + `…` + 后 4 位，长度 ≤ 7 不记录）。
+- **余额 Key 存入 Windows 凭据管理器**：通过 `keyring` v3（`windows-native`）安全存储，不写入 `config.json`、SQLite 或日志，彻底移除旧版 XOR 混淆。
+- **仅监听本机回环**：代理严格绑定 `127.0.0.1:{port}`，不对局域网开放。
+- **最小权限与严格 CSP**：遵循 Tauri 2 `capabilities/default.json` 最小权限配置。
+
+## 构建与测试（Tauri 2）
+
+环境要求：Windows 10/11 + WebView2 Runtime + Rust（stable，MSVC）+ Node.js ≥ 22.2 + pnpm。
+
+> **注意（Tauri 2）**：Tauri 2 **不再需要 `--features custom-protocol`**（旧版 Tauri 1 特性标志已移除），`pnpm tauri build` 会自动内嵌前端 `dist/`。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm tauri dev                                                      # 开发调试
+pnpm exec tsc --noEmit && pnpm build                                # 类型检查与前端构建
+pnpm tauri build                                                    # 打包 NSIS 安装包
+node tools/test-window-geometry.cjs                                 # 窗口几何回归测试（22 项断言）
+cargo test --manifest-path src-tauri/crates/tm-core/Cargo.toml      # tm-core 单元测试
+cargo test --manifest-path src-tauri/Cargo.toml                     # 后端单元测试
+cargo build --manifest-path src-tauri/Cargo.toml                    # 编译后端
+node tools/test-proxy-e2e.mjs                                       # 代理端到端测试
+```
+
+产物路径：
+- 安装包：`src-tauri\target\release\bundle\nsis\TokenMeter_0.2.0_x64-setup.exe`
+- 便携版：`src-tauri\target\release\TokenMeter.exe`
+
+## v0.2.0 更新摘要
+
+从 v0.1.0“定时轮询探测”全面重构为“**本地 AI 用量网关 + 官方余额看板**”：
+
+- 新增本地流式代理（`axum 0.7` + `reqwest 0.12`，`127.0.0.1:17321/{tool}/{provider}`）与 `--proxy-only` 模式；
+- 新增纯逻辑 `tm-core` crate（增量 SSE、四协议归一化、每百万 Token glob 计价、16 个厂商预设与参考价格表）；
+- 删除旧版 `poller.rs`、`responsePath`、发 chat 的测试连接及 XOR `crypto.rs`；
+- 新增 Windows 凭据管理器（`keyring` v3）与 DeepSeek / Kimi / SiliconFlow / OpenRouter 四个只读余额适配器；
+- 升级至 Tauri 2（托盘、单实例、开机自启插件、最小化 capabilities、`onMoved` 防抖拖动）；
+- 全面重做三态 UI、四标签详情面板、手写 SVG 柱状图、分币种汇总与 SQLite v2 存储；
+- 新增 `.github/workflows/ci.yml` 与代理端到端测试套件。
 
 ## 许可证
 
