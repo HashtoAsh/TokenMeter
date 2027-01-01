@@ -1,7 +1,7 @@
 use crate::models::*;
 use std::path::Path;
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_autostart::ManagerExt;
 
 /// Load v2 `config.json` from `path`. Missing files fall back to defaults and are created.
@@ -213,7 +213,43 @@ pub fn delete_provider(state: State<'_, Arc<AppState>>, id: String) -> Result<Ap
     Ok(cfg.clone())
 }
 
-// ========== Proxy (stubs until Phase B @proxy) ==========
+// ========== Proxy ==========
+
+pub async fn restart_proxy_internal(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    proxy_manager: &crate::proxy::ProxyManager,
+) -> ProxyStatus {
+    let (enabled, port) = {
+        let cfg = state.config.read().unwrap_or_else(|e| e.into_inner());
+        (cfg.proxy.enabled, cfg.proxy.port)
+    };
+
+    let lookup_state = Arc::clone(state);
+    let provider_lookup: crate::proxy::handler::ProviderLookup = Arc::new(move |id: &str| {
+        let cfg = lookup_state.config.read().unwrap_or_else(|e| e.into_inner());
+        cfg.providers.iter().find(|p| p.id == id).cloned()
+    });
+
+    let emit_app = app.clone();
+    let on_recorded: crate::proxy::OnRequestRecorded = Arc::new(move |record| {
+        let _ = emit_app.emit("request-recorded", record);
+    });
+
+    let ctx = Arc::new(crate::proxy::ProxyContext::new(
+        Arc::clone(&state.storage),
+        provider_lookup,
+        state.pricing_path.clone(),
+        Some(on_recorded),
+    ));
+
+    let status = proxy_manager.restart(enabled, port, ctx).await;
+    {
+        let mut current = state.proxy_status.write().unwrap_or_else(|e| e.into_inner());
+        *current = status.clone();
+    }
+    status
+}
 
 #[tauri::command]
 pub fn get_proxy_status(state: State<'_, Arc<AppState>>) -> Result<ProxyStatus, String> {
@@ -222,22 +258,26 @@ pub fn get_proxy_status(state: State<'_, Arc<AppState>>) -> Result<ProxyStatus, 
 }
 
 #[tauri::command]
-pub async fn restart_proxy(state: State<'_, Arc<AppState>>) -> Result<ProxyStatus, String> {
-    // Stub until Phase B @proxy wires the axum proxy lifecycle.
-    let status = state.proxy_status.read().unwrap_or_else(|e| e.into_inner());
-    Ok(status.clone())
+pub async fn restart_proxy(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    proxy_manager: State<'_, Arc<crate::proxy::ProxyManager>>,
+) -> Result<ProxyStatus, String> {
+    let status = restart_proxy_internal(&app, &state, &proxy_manager).await;
+    let _ = app.emit("proxy-status", &status);
+    Ok(status)
 }
 
-// ========== Balances (stubs until Phase B @balance) ==========
+// ========== Balances ==========
 
 #[tauri::command]
-pub fn set_balance_key(_provider_id: String, _key: String) -> Result<(), String> {
-    Err("Balance key storage is not wired yet".to_string())
+pub fn set_balance_key(provider_id: String, key: String) -> Result<(), String> {
+    crate::secrets::set_balance_key(&provider_id, &key)
 }
 
 #[tauri::command]
-pub fn clear_balance_key(_provider_id: String) -> Result<(), String> {
-    Err("Balance key storage is not wired yet".to_string())
+pub fn clear_balance_key(provider_id: String) -> Result<(), String> {
+    crate::secrets::clear_balance_key(&provider_id)
 }
 
 #[tauri::command]
@@ -247,10 +287,10 @@ pub fn get_balances(state: State<'_, Arc<AppState>>) -> Result<Vec<BalanceSnapsh
 
 #[tauri::command]
 pub async fn refresh_balances(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<BalanceSnapshot>, String> {
-    // Stub until Phase B @balance wires official balance adapters.
-    state.storage.get_latest_balances()
+    crate::balance::scheduler::refresh_all_balances(&state, Some(&app)).await
 }
 
 // ========== Pricing Overrides ==========

@@ -1,4 +1,4 @@
-import React, { Component, ErrorInfo, ReactNode } from 'react';
+import { Component, type ErrorInfo, type ReactNode } from 'react';
 
 interface Props {
   children: ReactNode;
@@ -30,16 +30,21 @@ export default class ErrorBoundary extends Component<Props, State> {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex items-center justify-center min-h-screen bg-gray-900/95 text-white">
-          <div className="text-center max-w-md p-6">
-            <div className="text-4xl mb-4">⚠️</div>
-            <h2 className="text-lg font-medium mb-2">应用出现错误</h2>
-            <p className="text-sm text-gray-400 mb-4">
-              {this.state.error?.message || '发生了未知错误'}
-            </p>
+        <div className="flex h-screen w-full items-center justify-center glass-panel text-ink-primary rounded-xl p-4">
+          <div className="max-w-xs text-center space-y-3">
+            <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-full border border-status-error/30 bg-status-error/10 text-status-error text-sm font-semibold">
+              !
+            </div>
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-ink-primary">界面渲染出错</h2>
+              <p className="text-[11px] leading-relaxed text-ink-secondary break-words select-text">
+                {this.state.error?.message || '发生了未知错误'}
+              </p>
+            </div>
             <button
+              type="button"
               onClick={this.handleReload}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-500 rounded text-sm"
+              className="rounded-lg border border-accent/40 bg-accent/15 px-3 py-1.5 text-xs font-medium text-accent hover:bg-accent/25 transition-colors"
             >
               重新加载
             </button>
