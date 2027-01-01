@@ -1,5 +1,250 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <rect x="1" y="1" width="30" height="30" rx="7" fill="#1f2937"/>
-  <rect x="10" y="7" width="3" height="18" rx="1.5" fill="#60a5fa"/>
-  <rect x="19" y="7" width="3" height="18" rx="1.5" fill="#4ade80" opacity="0.75"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <!-- Deep obsidian metallic glass base -->
+    <linearGradient id="bg-base" x1="180" y1="72" x2="844" y2="952" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A253C"/>
+      <stop offset="40%" stop-color="#0E1524"/>
+      <stop offset="100%" stop-color="#070B13"/>
+    </linearGradient>
+
+    <!-- Silky feathered top ambient dome sheen (no hard ellipse edge) -->
+    <radialGradient id="top-sheen" cx="512" cy="80" r="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CBD5E1" stop-opacity="0.16"/>
+      <stop offset="32%" stop-color="#93C5FD" stop-opacity="0.07"/>
+      <stop offset="68%" stop-color="#38BDF8" stop-opacity="0.015"/>
+      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Ambient semantic light pools inside obsidian glass -->
+    <radialGradient id="glow-cyan" cx="310" cy="366" r="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="glow-emerald" cx="512" cy="366" r="280" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.15"/>
+      <stop offset="60%" stop-color="#34D399" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="glow-amber" cx="728" cy="366" r="290" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24" stop-opacity="0.16"/>
+      <stop offset="58%" stop-color="#FB923C" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#FBBF24" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="glow-violet" cx="512" cy="630" r="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A78BFA" stop-opacity="0.10"/>
+      <stop offset="65%" stop-color="#38BDF8" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#090D16" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Outer squircle glass rim (sharp contrast on BOTH dark & light taskbars) -->
+    <linearGradient id="rim-outer" x1="512" y1="72" x2="512" y2="952" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F1F5F9" stop-opacity="0.54"/>
+      <stop offset="22%" stop-color="#CBD5E1" stop-opacity="0.24"/>
+      <stop offset="72%" stop-color="#475569" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.26"/>
+    </linearGradient>
+
+    <!-- Inner glass bevel highlight -->
+    <linearGradient id="rim-inner" x1="512" y1="76" x2="512" y2="948" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/>
+      <stop offset="22%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+      <stop offset="82%" stop-color="#000000" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.10"/>
+    </linearGradient>
+
+    <!-- Precision outer meter arc gradient -->
+    <linearGradient id="arc-grad" x1="210" y1="680" x2="840" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="36%" stop-color="#34D399"/>
+      <stop offset="68%" stop-color="#A78BFA"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+
+    <!-- Soft bloom behind outer meter arc -->
+    <filter id="arc-glow" x="60" y="60" width="904" height="904" filterUnits="userSpaceOnUse">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="16" result="blur"/>
+      <feColorMatrix in="blur" type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0.50 0"/>
+    </filter>
+
+    <!-- Single refined endpoint halo on the arc -->
+    <filter id="arc-bead-glow" x="780" y="340" width="116" height="116" filterUnits="userSpaceOnUse">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="10" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- T Crossbar: Luminous Capsule Meter Bar (cyan -> emerald -> amber-gold) -->
+    <linearGradient id="bar-grad" x1="256" y1="366" x2="768" y2="366" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="48%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#FBBF24"/>
+    </linearGradient>
+
+    <!-- Cylindrical glass bevel sheen on crossbar -->
+    <linearGradient id="bar-sheen" x1="512" y1="306" x2="512" y2="426" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.46"/>
+      <stop offset="28%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="52%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="82%" stop-color="#090D16" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#090D16" stop-opacity="0.30"/>
+    </linearGradient>
+
+    <!-- Delicate glass highlight rim on crossbar -->
+    <linearGradient id="bar-rim" x1="256" y1="306" x2="768" y2="426" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.88"/>
+      <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#FEF3C7" stop-opacity="0.88"/>
+    </linearGradient>
+
+    <!-- Ambient glow cast by the meter crossbar -->
+    <filter id="bar-glow" x="170" y="220" width="684" height="300" filterUnits="userSpaceOnUse">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="26" result="blur"/>
+      <feColorMatrix in="blur" type="matrix" values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 0.56 0"/>
+    </filter>
+
+    <!-- T Vertical Stem: sculpted brushed pearl-platinum pillar -->
+    <linearGradient id="stem-grad" x1="512" y1="454" x2="512" y2="788" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="24%" stop-color="#F1F5F9"/>
+      <stop offset="68%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#8FA1B8"/>
+    </linearGradient>
+
+    <!-- Subtle directional light shading across stem width (cylindrical volume) -->
+    <linearGradient id="stem-cyl" x1="444" y1="454" x2="580" y2="454" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A" stop-opacity="0.14"/>
+      <stop offset="22%" stop-color="#FFFFFF" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="82%" stop-color="#0F172A" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.24"/>
+    </linearGradient>
+
+    <!-- Physical emerald/cyan bounced glow from hovering crossbar onto top of stem! -->
+    <radialGradient id="stem-bounce" cx="512" cy="446" r="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7" stop-opacity="0.46"/>
+      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle crisp metallic edge on stem -->
+    <linearGradient id="stem-rim" x1="512" y1="454" x2="512" y2="788" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ECFDF5" stop-opacity="0.92"/>
+      <stop offset="32%" stop-color="#FFFFFF" stop-opacity="0.58"/>
+      <stop offset="72%" stop-color="#CBD5E1" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#475569" stop-opacity="0.46"/>
+    </linearGradient>
+
+    <!-- Soft layered elevation shadow under T monogram -->
+    <filter id="t-shadow" x="180" y="240" width="664" height="630" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="22" stdDeviation="20" flood-color="#020617" flood-opacity="0.72"/>
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#020617" flood-opacity="0.52"/>
+    </filter>
+
+    <clipPath id="squircle-clip">
+      <rect x="72" y="72" width="880" height="880" rx="216" ry="216"/>
+    </clipPath>
+
+    <clipPath id="stem-clip">
+      <rect x="444" y="454" width="136" height="334" rx="68" ry="68"/>
+    </clipPath>
+
+    <clipPath id="bar-clip">
+      <rect x="256" y="306" width="512" height="120" rx="60" ry="60"/>
+    </clipPath>
+  </defs>
+
+  <!-- Clipped Obsidian Glass Interior -->
+  <g clip-path="url(#squircle-clip)">
+    <rect x="72" y="72" width="880" height="880" fill="url(#bg-base)"/>
+    <rect x="72" y="72" width="880" height="880" fill="url(#top-sheen)"/>
+    <rect x="72" y="72" width="880" height="880" fill="url(#glow-cyan)"/>
+    <rect x="72" y="72" width="880" height="880" fill="url(#glow-emerald)"/>
+    <rect x="72" y="72" width="880" height="880" fill="url(#glow-amber)"/>
+    <rect x="72" y="72" width="880" height="880" fill="url(#glow-violet)"/>
+
+    <!-- Ultra-subtle concentric instrument engraving rings -->
+    <circle cx="512" cy="512" r="290" stroke="#CBD5E1" stroke-opacity="0.045" stroke-width="1.5"/>
+    <circle cx="512" cy="512" r="394" stroke="#CBD5E1" stroke-opacity="0.04" stroke-width="1.5"/>
+
+    <!-- Mathematically symmetric radial gauge ticks (r=374 -> 388 around 512,512) -->
+    <!-- Angles (deg from +X clockwise): 180, 204, 228, 252, 270(major), 288, 312, 336, 0 -->
+    <g stroke="#CBD5E1" stroke-linecap="round">
+      <line x1="138.0" y1="512.0" x2="124.0" y2="512.0" stroke-width="2.5" stroke-opacity="0.24"/>
+      <line x1="170.3" y1="359.9" x2="157.5" y2="354.2" stroke-width="2" stroke-opacity="0.18"/>
+      <line x1="261.7" y1="234.1" x2="252.4" y2="223.7" stroke-width="2" stroke-opacity="0.19"/>
+      <line x1="396.4" y1="156.3" x2="392.1" y2="143.0" stroke-width="2" stroke-opacity="0.21"/>
+      <line x1="512.0" y1="138.0" x2="512.0" y2="120.0" stroke-width="3" stroke-opacity="0.34"/>
+      <line x1="627.6" y1="156.3" x2="631.9" y2="143.0" stroke-width="2" stroke-opacity="0.21"/>
+      <line x1="762.3" y1="234.1" x2="771.6" y2="223.7" stroke-width="2" stroke-opacity="0.19"/>
+      <line x1="853.7" y1="359.9" x2="866.5" y2="354.2" stroke-width="2" stroke-opacity="0.18"/>
+      <line x1="886.0" y1="512.0" x2="900.0" y2="512.0" stroke-width="2.5" stroke-opacity="0.24"/>
+    </g>
+
+    <!-- Outer Precision Meter Arc (252° track: 144° -> 36° clockwise via top, r=344) -->
+    <!-- Full recessed track -->
+    <path d="M 233.70 714.20 A 344 344 0 1 1 790.30 714.20"
+          stroke="#1E293B" stroke-width="28" stroke-linecap="round" stroke-opacity="0.72"/>
+    <path d="M 233.70 714.20 A 344 344 0 1 1 790.30 714.20"
+          stroke="#94A3B8" stroke-width="1.5" stroke-linecap="round" stroke-opacity="0.16"
+          fill="none"/>
+
+    <!-- Active glow & progress arc (~78% filled: 144° -> 340.56°) -->
+    <path d="M 233.70 714.20 A 344 344 0 1 1 836.39 397.51"
+          stroke="url(#arc-grad)" stroke-width="30" stroke-linecap="round"
+          filter="url(#arc-glow)" opacity="0.52"/>
+    <path d="M 233.70 714.20 A 344 344 0 1 1 836.39 397.51"
+          stroke="url(#arc-grad)" stroke-width="24" stroke-linecap="round"/>
+
+    <!-- Subtle inner highlight ribbon on active arc -->
+    <path d="M 233.70 714.20 A 344 344 0 1 1 836.39 397.51"
+          stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-opacity="0.16"/>
+
+    <!-- Single refined glowing beacon bead at active meter tip -->
+    <g filter="url(#arc-bead-glow)">
+      <circle cx="836.39" cy="397.51" r="13" fill="#FEF3C7"/>
+    </g>
+    <circle cx="836.39" cy="397.51" r="6.5" fill="#FFFFFF"/>
+
+    <!-- Soft ambient bloom behind T crossbar -->
+    <rect x="256" y="306" width="512" height="120" rx="60" ry="60"
+          fill="url(#bar-grad)" filter="url(#bar-glow)" opacity="0.50"/>
+
+    <!-- Sculpted Geometric T Monogram -->
+    <g filter="url(#t-shadow)">
+      <!-- Vertical Stem: smooth pearl-platinum capsule with bounce light -->
+      <g clip-path="url(#stem-clip)">
+        <rect x="444" y="454" width="136" height="334" rx="68" ry="68" fill="url(#stem-grad)"/>
+        <rect x="444" y="454" width="136" height="334" rx="68" ry="68" fill="url(#stem-cyl)"/>
+        <!-- Colored light reflected down from the glowing crossbar -->
+        <rect x="444" y="454" width="136" height="150" fill="url(#stem-bounce)"/>
+      </g>
+      <rect x="445" y="455" width="134" height="332" rx="67" ry="67" stroke="url(#stem-rim)" stroke-width="2"/>
+
+      <!-- Horizontal Crossbar: pure luminous capsule meter bar -->
+      <g clip-path="url(#bar-clip)">
+        <rect x="256" y="306" width="512" height="120" fill="url(#bar-grad)"/>
+        <rect x="256" y="306" width="512" height="120" fill="url(#bar-sheen)"/>
+        <!-- Soft top glass glint streak -->
+        <rect x="288" y="317" width="448" height="22" rx="11" fill="#FFFFFF" fill-opacity="0.18"/>
+        <!-- Whisper-subtle meter notch dividers (quiet at 1024px, invisible clutter at 16px) -->
+        <line x1="426" y1="342" x2="426" y2="390" stroke="#090D16" stroke-opacity="0.13" stroke-width="2.5" stroke-linecap="round"/>
+        <line x1="429" y1="342" x2="429" y2="390" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5" stroke-linecap="round"/>
+        <line x1="595" y1="342" x2="595" y2="390" stroke="#090D16" stroke-opacity="0.13" stroke-width="2.5" stroke-linecap="round"/>
+        <line x1="598" y1="342" x2="598" y2="390" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.5" stroke-linecap="round"/>
+      </g>
+      <rect x="257.25" y="307.25" width="509.5" height="117.5" rx="58.75" ry="58.75" stroke="url(#bar-rim)" stroke-width="2.5"/>
+    </g>
+
+    <!-- Inner glass rim bevel -->
+    <rect x="75" y="75" width="874" height="874" rx="213" ry="213" stroke="url(#rim-inner)" stroke-width="4"/>
+  </g>
+
+  <!-- Crisp Outer Squircle Rim (separates icon cleanly on dark AND light taskbars) -->
+  <rect x="73.5" y="73.5" width="877" height="877" rx="214.5" ry="214.5" stroke="url(#rim-outer)" stroke-width="3"/>
 </svg>
