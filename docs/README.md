@@ -14,7 +14,8 @@ TokenMeter v1.0.0 is a **local AI usage gateway + official balance dashboard** p
 | [architecture.md](architecture.md) | Module breakdown, proxy/balance pipelines, window state machine, SQLite v2 |
 | [api-design.md](api-design.md) | Proxy HTTP contract, 18 Tauri commands, 3 events, config v2 schema, pricing |
 | [tech-stack.md](tech-stack.md) | Exact dependency list, Tauri 2 capabilities, Tailwind design tokens |
-| [third-party-licenses.md](third-party-licenses.md) | Third-party dependency licenses (note: generated for v0.1; regenerate after release) |
+| [config.example.json](config.example.json) | Sample `config.json` v2 configuration |
+| [third-party-licenses.md](third-party-licenses.md) | Third-party dependency licenses (v1.0.0) |
 
 ## Project at a Glance
 
@@ -42,7 +43,8 @@ TokenMeter v1.0.0 是一个以透明贴边 Windows 桌面悬浮窗形态运行�
 | [architecture.md](architecture.md) | 模块划分、代理与余额流水线、窗口状态机、SQLite v2 |
 | [api-design.md](api-design.md) | 代理 HTTP 契约、18 个 Tauri 命令、3 个事件、config v2 schema、计价规则 |
 | [tech-stack.md](tech-stack.md) | 真实依赖清单、Tauri 2 capabilities、Tailwind 视觉规范 |
-| [third-party-licenses.md](third-party-licenses.md) | 第三方依赖许可证 |
+| [config.example.json](config.example.json) | `config.json` v2 配置示例 |
+| [third-party-licenses.md](third-party-licenses.md) | 第三方依赖许可证（v1.0.0） |
 
 ## 项目概览
 
